@@ -1,0 +1,136 @@
+# drv_miotMCU — Xiaomi MIoT serial protocol for OpenBeken
+
+An OpenBeken driver implementing the **module (Wi-Fi) half of the Xiaomi MIoT serial
+protocol**, so a device's own MCU can be driven locally instead of through the
+vendor's cloud.
+
+> **Status: skeleton.** The line framer and poll loop are written; property mapping
+> to OpenBeken channels is not. See [What's left](#whats-left).
+
+There is **no MIoT driver in OpenBeken upstream** — only `drv_tuyaMCU` and
+`drv_girierMCU`. This is intended for upstreaming, and applies to any device in the
+Xiaomi/Dreame ecosystem using this protocol, not just the one it was developed on.
+
+## The protocol
+
+Plain ASCII, `\r`-terminated, 115200 8N1. **The MCU is the master**: it polls, the
+module answers. Cloud commands therefore arrive as *replies* to the MCU's own polling
+rather than as pushes.
+
+```
+MCU -> module   get_down                          poll, ~5 Hz
+module -> MCU   down none                         nothing pending
+module -> MCU   down action 3 1 1 2               invoke an action
+module -> MCU   down get_properties 2 1 4 1       read properties
+module -> MCU   down set_properties 3 2 0         write a property
+MCU -> module   result <siid> <piid> <code> [value] ...
+MCU -> module   properties_changed <siid> <piid> <value> ...
+MCU -> module   event_occured <siid> <eiid> <piid> <value> ...
+MCU -> module   net / time posix / model / version / mac      housekeeping
+```
+
+Dreame renames Xiaomi's `MIIO_` prefix to `DMIO_`; both are accepted.
+
+### Two things that will bite an implementer
+
+**The MCU retransmits unacknowledged pushes in a hot loop.** With nothing answering,
+one `properties_changed` was resent **354 times in 6 seconds**. Every line must be
+acked with `ok` promptly. This never appears in stock captures, because the real
+module always answers — it only shows up once *you* are the module.
+
+**In `result`, the value field is optional**, and its absence is positionally
+indistinguishable from the start of the next tuple:
+
+```
+query   get_properties 4 1  4 2  5 1  5 2
+result             4 1 0 0  4 2 0 0  5 1 0  5 2 0
+                   └ 4 ──┘  └ 4 ──┘  └ 3 ┘  └ 3 ┘
+```
+
+Parsing positionally silently desynchronises and yields plausible nonsense. Parse
+guided by the pairs that were requested, with backtracking.
+
+## Repository layout
+
+```
+src/       drv_miotMCU.c / .h — the driver
+patches/   install.sh — inject into an OpenBeken checkout (idempotent)
+docker/    Dockerfile + build.sh — reproducible BL602 build, no system installs
+tools/     miot_module_sim.py — the same protocol in Python, as a reference
+docs/      build notes
+```
+
+## Quick start
+
+```bash
+./patches/install.sh /path/to/OpenBK7231T_App
+./docker/build.sh --src /path/to/OpenBK7231T_App
+```
+
+On the device:
+
+```
+SetFlag 26 1        # use /dev/ttyS1, else the driver fights the log console
+reboot
+startDriver MiotMCU
+```
+
+Test with no hardware attached:
+
+```
+uartFakeHex 67 65 74 5F 64 6F 77 6E 0D      # "get_down\r"  -> expect "down none"
+```
+
+Clean up the Docker image when you're done — a single tag, nothing dangling:
+
+```bash
+./docker/build.sh --clean
+```
+
+## The Python reference
+
+[`tools/miot_module_sim.py`](tools/miot_module_sim.py) implements the same module half
+on a laptop, driving the MCU over a USB-UART adapter. It was used to **prove the
+protocol on real hardware before any C was written** — commanding a dispense, reading
+the bowl weight, taring the scale and enumerating the whole property space.
+
+Worth keeping as an oracle: when the driver misbehaves, compare against a
+known-working implementation of the same exchange.
+
+## Platform notes (BL602)
+
+- `HAL_UART_Init` opens the fd **once**, so the baud rate cannot be changed at
+  runtime. Init at 115200 and leave it.
+- Config flag **26** (`OBK_FLAG_USE_SECONDARY_UART`) selects `/dev/ttyS1` over
+  `/dev/ttyS0`. Without it the driver collides with the log console.
+- The quick tick runs at ~40 Hz, eight times the MCU's poll rate, so worst-case reply
+  latency is ~25 ms — comfortably inside the retransmission window.
+- The SDK ships its own **x86_64** RISC-V toolchain and links prebuilt `.a` blobs, so
+  the Docker build is pinned to `linux/amd64` and runs emulated on Apple Silicon.
+
+## What's left
+
+- Parse `result` / `properties_changed` / `event_occured` and map them to channels.
+  Every channel needs an explicit `CHANNEL_SetType` — `ChType_Default` is silently
+  never published *and* never discovered.
+- Answer housekeeping properly. `net` in particular must report a connected state, or
+  the MCU may refuse to run its schedules.
+- A configurable siid/piid → channel mapping, in the style of
+  `linkGirierMCUOutputToChannel`.
+- Home Assistant discovery. Plain typed channels are picked up automatically; only a
+  `button` to trigger an action needs `onHassDiscovery`.
+
+Note `drv_girierMCU.c` is the right *shape* to copy but has real defects — leaks, an
+uninitialised variable, a `memcpy` that overwrites a length byte. Take its structure,
+not its content.
+
+## Reference device
+
+Developed against a **MOVA PF10 Pro** pet feeder (internally Dreame AFF155,
+`mova.feeder.q2401`) with an X-C13SG module (TG7100C, a BL602 clone). The full
+reverse-engineering record — teardown, protocol captures, device map — lives in a
+separate repository so this one stays vendor-neutral.
+
+## License
+
+MIT.
