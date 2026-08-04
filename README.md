@@ -97,6 +97,40 @@ the bowl weight, taring the scale and enumerating the whole property space.
 Worth keeping as an oracle: when the driver misbehaves, compare against a
 known-working implementation of the same exchange.
 
+## The UART pins will probably not be where OpenBeken expects
+
+**This bites any BL602 device whose vendor muxed the MCU link off the default pins**,
+which BL602 encourages since any peripheral can reach any GPIO.
+
+`HAL_UART_Init` accepts `txOverride`/`rxOverride`, but **the BL602 implementation
+ignores them entirely** — it only picks between `/dev/ttyS0` and `/dev/ttyS1`, whose
+pins come from the SDK's *device tree*:
+
+```
+bfl_main.c:  vfs_uart_init(fdt, offset, uart_node, 2);
+```
+
+Stock tree:
+
+| Device | rx | tx | baud |
+|---|---|---|---|
+| ttyS0 | GPIO7 | GPIO16 | 2000000 |
+| ttyS1 | GPIO3 | GPIO4 | 115200 |
+
+If neither matches your board, the driver will run happily and never see a byte.
+
+`patches/bl602-uart-pins.sh` rewrites the ttyS1 node. Defaults suit the reference
+device (`rx=1 tx=12`); pass your own as arguments. The device tree is compiled into
+the flash image, so rebuild after changing it.
+
+```bash
+./patches/bl602-uart-pins.sh /path/to/OpenBK7231T_App [rx] [tx]
+./patches/bl602-uart-pins.sh --restore /path/to/OpenBK7231T_App
+```
+
+Making `HAL_UART_Init` honour its own override arguments on BL602 would be a
+worthwhile upstream fix — the signature already promises it.
+
 ## Platform notes (BL602)
 
 - `HAL_UART_Init` opens the fd **once**, so the baud rate cannot be changed at
