@@ -75,6 +75,34 @@ reboot
 startDriver MiotMCU
 ```
 
+### Updating firmware over the network (BL602)
+
+**OTA works on BL602, but not the way the UI suggests.** The `/ota_exec?host=<url>`
+route -- the "enter a URL" box -- is a no-op here: `OTA_RequestDownloadFromHTTP` has
+branches for BEKEN, ECR6600, W600/W800, XRADIO and REALTEK_NEW, and **none for
+BL602**, so the request is logged and then silently does nothing. That failure mode
+costs an hour if you assume the URL box works.
+
+The path that does work is a plain **POST of the `.bin.xz.ota` payload**, which is
+what the page's own uploader does:
+
+```bash
+curl -X POST --data-binary @OpenBL602_<ver>_OTA.bin.xz.ota http://<device>/api/ota
+curl "http://<device>/index?restart=1"
+```
+
+A successful upload answers `{"size":<bytes>}`. Verify afterwards that the build
+string actually changed -- that is the only proof the new image is running:
+
+```bash
+curl -s http://<device>/index | grep -oE 'dev_[a-z0-9_]+'
+```
+
+Verified on hardware: `dev_ctl2_172201` -> `dev_ota_000110`, with config, LittleFS
+and the MQTT session all intact afterwards. Note the FW partition is dual-slot
+(`addr0=0x010000`, `addr1=0x0d8000`), so a failed OTA falls back rather than
+bricking.
+
 ### Making it survive a reboot
 
 `startDriver` is not persistent. Put [`device/autoexec.bat`](device/autoexec.bat)

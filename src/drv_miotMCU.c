@@ -28,12 +28,17 @@
 // How many siid/piid -> channel mappings we can hold. MIoT allows 64 params
 // per command, but our line buffer caps us long before that.
 #define MIOTMCU_MAX_PROPS		16
-// Tokens in one parsed line. A 128 byte line cannot hold more than this.
-#define MIOTMCU_MAX_TOKENS		48
+// Tokens in one parsed line. A get_properties result is at most 4 tokens per
+// property, so this only has to cover MIOTMCU_MAX_PROPS * 4 with headroom.
+#define MIOTMCU_MAX_TOKENS		72
 
-// Longest line we will reassemble. Real MIoT lines are short
-// ("down set_properties 3 2 0"), 128 leaves plenty of headroom.
-#define MIOTMCU_LINE_SIZE		128
+// Longest line we will reassemble. Most MIoT lines are short
+// ("down set_properties 3 2 0"), but the schedule property is a single string
+// holding every record concatenated, and writing it is one long line:
+// "down set_properties 3 6 \"<10 hex chars per schedule>\"". At 128 bytes that
+// capped us at ~10 schedules -- our limit, not the device's. MIoT allows 512
+// per command, so use that.
+#define MIOTMCU_LINE_SIZE		512
 // UART ring buffer. Sized for the retransmission storm: ~60 lines/s of ~40
 // bytes is ~2.4 kB/s, and we drain at 40 Hz, so 1024 is very comfortable.
 #define MIOTMCU_RX_BUFFER_SIZE	1024
@@ -288,8 +293,11 @@ static void MiotMCU_ProcessLine(const char *line) {
 
 	// result <siid> <piid> <code> [value] ...   -- the answer to our poll
 	if (!strncmp(line, "result ", 7)) {
-		char work[MIOTMCU_LINE_SIZE];
-		char *tok[MIOTMCU_MAX_TOKENS];
+		// static, not stack: MIOTMCU_LINE_SIZE is 512 and this driver runs on a
+		// 276 KB part with modest task stacks. ProcessLine is called from one
+		// place and is not reentrant, so sharing is safe.
+		static char work[MIOTMCU_LINE_SIZE];
+		static char *tok[MIOTMCU_MAX_TOKENS];
 		int code[MIOTMCU_MAX_PROPS], hasVal[MIOTMCU_MAX_PROPS], val[MIOTMCU_MAX_PROPS];
 		int nTok, i;
 
@@ -327,8 +335,8 @@ static void MiotMCU_ProcessLine(const char *line) {
 	// properties_changed <siid> <piid> <value> ...  -- an unsolicited push.
 	// Plain triples, so no ambiguity here.
 	if (!strncmp(line, "properties_changed ", 19)) {
-		char work[MIOTMCU_LINE_SIZE];
-		char *tok[MIOTMCU_MAX_TOKENS];
+		static char work[MIOTMCU_LINE_SIZE];
+		static char *tok[MIOTMCU_MAX_TOKENS];
 		int nTok, i;
 
 		MiotMCU_SendLine("ok");
