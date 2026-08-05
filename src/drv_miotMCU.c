@@ -67,10 +67,33 @@ typedef struct miotProp_s {
 	// properties the device reports in tenths (portion size lives at both
 	// 3/5 in grams and 3/4 in 0.1 g). 1 means no scaling.
 	int divider;
+	// Writing this channel sends "down set_properties". Off by default: a
+	// read-only property that silently accepts writes is worse than one that
+	// visibly cannot be written.
+	bool writable;
 } miotProp_t;
 
 static miotProp_t g_props[MIOTMCU_MAX_PROPS];
 static int g_propCount = 0;
+
+// Actions have no state to read back, so they are a separate table: writing
+// the channel invokes "down action <siid> <aiid> <piid> <value>". Dispense is
+// 3/1/1 with the portion count as the value, tare is 6/1/1 with 0.
+typedef struct miotAction_s {
+	int siid;
+	int aiid;
+	int piid;
+	int channel;
+} miotAction_t;
+
+static miotAction_t g_actions[MIOTMCU_MAX_PROPS];
+static int g_actionCount = 0;
+
+// Set while we are pushing MCU-sourced values into channels. Without this,
+// CHANNEL_Set below re-enters us through onChannelChanged and we would send
+// the value we just received straight back as a set_properties, on every
+// single poll.
+static bool g_bApplyingFromMcu = false;
 
 // The (siid, piid) pairs of the get_properties currently in flight, in the
 // order we asked for them. Parsing `result` REQUIRES this: see
@@ -177,7 +200,9 @@ static void MiotMCU_ApplyValue(int siid, int piid, int value) {
 		if (g_props[i].siid == siid && g_props[i].piid == piid) {
 			if (g_props[i].divider > 1)
 				value = value / g_props[i].divider;
+			g_bApplyingFromMcu = true;
 			CHANNEL_Set(g_props[i].channel, value, 0);
+			g_bApplyingFromMcu = false;
 			addLogAdv(LOG_DEBUG, LOG_FEATURE_TUYAMCU,
 				"MiotMCU %i/%i -> channel %i = %i", siid, piid, g_props[i].channel, value);
 			return;
@@ -406,11 +431,94 @@ void MiotMCU_RunEverySecond() {
 	}
 }
 
-// linkMiotPropertyToChannel <siid> <piid> <channel> [divider]
+//
+// Called by OpenBeken whenever a channel value changes, including from Home
+// Assistant. This is what makes the device controllable rather than just
+// observable.
+//
+void MiotMCU_OnChannelChanged(int ch, int val) {
+	char tmp[MIOTMCU_LINE_SIZE];
+	int i;
+
+	// Our own poll results come back through here too. Sending them onwards
+	// would turn every read into a write.
+	if (g_bApplyingFromMcu)
+		return;
+
+	for (i = 0; i < g_actionCount; i++) {
+		if (g_actions[i].channel == ch) {
+			if (val == 0)
+				return;			// our own reset below, or a no-op write
+			snprintf(tmp, sizeof(tmp), "down action %i %i %i %i",
+				g_actions[i].siid, g_actions[i].aiid, g_actions[i].piid, val);
+			MiotMCU_QueueDown(tmp);
+			addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU action from channel %i: %s", ch, tmp);
+			// Actions are momentary, but CHANNEL_Set ignores a write that does
+			// not change the value - so leaving the channel at N would make
+			// "dispense N portions" work exactly once. Snap back to 0 so the
+			// same request can be issued again.
+			g_bApplyingFromMcu = true;
+			CHANNEL_Set(ch, 0, CHANNEL_SET_FLAG_SILENT);
+			g_bApplyingFromMcu = false;
+			return;
+		}
+	}
+	for (i = 0; i < g_propCount; i++) {
+		if (g_props[i].channel == ch) {
+			if (!g_props[i].writable)
+				return;
+			if (g_props[i].divider > 1)
+				val = val * g_props[i].divider;
+			snprintf(tmp, sizeof(tmp), "down set_properties %i %i %i",
+				g_props[i].siid, g_props[i].piid, val);
+			MiotMCU_QueueDown(tmp);
+			addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU write from channel %i: %s", ch, tmp);
+			return;
+		}
+	}
+}
+
+// linkMiotActionToChannel <siid> <aiid> <piid> <channel>
+// Writing the channel invokes the action with the written value, so a HA
+// number box for "portions" dispenses that many.
+static commandResult_t MiotMCU_Cmd_LinkAction(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	int siid, aiid, piid, channel, i;
+
+	Tokenizer_TokenizeString(args, 0);
+	if (Tokenizer_CheckArgsCountAndPrintWarning(cmd, 4)) {
+		return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+	}
+	siid = Tokenizer_GetArgInteger(0);
+	aiid = Tokenizer_GetArgInteger(1);
+	piid = Tokenizer_GetArgInteger(2);
+	channel = Tokenizer_GetArgInteger(3);
+
+	for (i = 0; i < g_actionCount; i++) {
+		if (g_actions[i].channel == channel) {
+			g_actions[i].siid = siid;
+			g_actions[i].aiid = aiid;
+			g_actions[i].piid = piid;
+			return CMD_RES_OK;
+		}
+	}
+	if (g_actionCount >= MIOTMCU_MAX_PROPS)
+		return CMD_RES_ERROR;
+	g_actions[g_actionCount].siid = siid;
+	g_actions[g_actionCount].aiid = aiid;
+	g_actions[g_actionCount].piid = piid;
+	g_actions[g_actionCount].channel = channel;
+	g_actionCount++;
+	addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU,
+		"MiotMCU: action %i/%i/%i on channel %i", siid, aiid, piid, channel);
+	return CMD_RES_OK;
+}
+
+// linkMiotPropertyToChannel <siid> <piid> <channel> [divider] [writable]
 // Mirrors linkTuyaMCUOutputToChannel, so the wiring lives in autoexec.bat
-// rather than in C.
+// rather than in C. `writable` defaults to 0.
 static commandResult_t MiotMCU_Cmd_LinkProperty(const void* context, const char* cmd, const char* args, int cmdFlags) {
 	int siid, piid, channel, divider, i;
+	bool writable;
 
 	Tokenizer_TokenizeString(args, 0);
 	if (Tokenizer_CheckArgsCountAndPrintWarning(cmd, 3)) {
@@ -420,6 +528,7 @@ static commandResult_t MiotMCU_Cmd_LinkProperty(const void* context, const char*
 	piid = Tokenizer_GetArgInteger(1);
 	channel = Tokenizer_GetArgInteger(2);
 	divider = Tokenizer_GetArgIntegerDefault(3, 1);
+	writable = Tokenizer_GetArgIntegerDefault(4, 0) ? true : false;
 	if (divider < 1)
 		divider = 1;
 
@@ -429,6 +538,7 @@ static commandResult_t MiotMCU_Cmd_LinkProperty(const void* context, const char*
 		if (g_props[i].siid == siid && g_props[i].piid == piid) {
 			g_props[i].channel = channel;
 			g_props[i].divider = divider;
+			g_props[i].writable = writable;
 			return CMD_RES_OK;
 		}
 	}
@@ -441,10 +551,11 @@ static commandResult_t MiotMCU_Cmd_LinkProperty(const void* context, const char*
 	g_props[g_propCount].piid = piid;
 	g_props[g_propCount].channel = channel;
 	g_props[g_propCount].divider = divider;
+	g_props[g_propCount].writable = writable;
 	g_propCount++;
 
 	addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU,
-		"MiotMCU: mapped %i/%i -> channel %i (divider %i)", siid, piid, channel, divider);
+		"MiotMCU: mapped %i/%i -> channel %i (divider %i, writable %i)", siid, piid, channel, divider, (int)writable);
 	return CMD_RES_OK;
 }
 
@@ -502,7 +613,9 @@ void MiotMCU_Shutdown() {
 	g_bHasPendingDown = false;
 	g_queriedCount = 0;
 	g_propCount = 0;
+	g_actionCount = 0;
 	g_pollCounter = 0;
+	g_bApplyingFromMcu = false;
 }
 
 void MiotMCU_Init() {
@@ -511,7 +624,9 @@ void MiotMCU_Init() {
 	g_bHasPendingDown = false;
 	g_queriedCount = 0;
 	g_propCount = 0;
+	g_actionCount = 0;
 	g_pollCounter = 0;
+	g_bApplyingFromMcu = false;
 
 	// MIoT is 115200 8N1, no parity, no hardware flow control.
 	// NOTE (BL602): HAL_UART_Init only opens the fd once, so this must be the
@@ -541,6 +656,11 @@ void MiotMCU_Init() {
 	//cmddetail:"fn":"MiotMCU_Cmd_PollInterval","file":"driver/drv_miotMCU.c","requires":"",
 	//cmddetail:"examples":"miot_pollInterval 10"}
 	CMD_RegisterCommand("miot_pollInterval", MiotMCU_Cmd_PollInterval, NULL);
+	//cmddetail:{"name":"linkMiotActionToChannel","args":"[SIID] [AIID] [PIID] [Channel]",
+	//cmddetail:"descr":"Invokes a MIoT action when the given channel is written, passing the written value. Use for dispense and tare.",
+	//cmddetail:"fn":"MiotMCU_Cmd_LinkAction","file":"driver/drv_miotMCU.c","requires":"",
+	//cmddetail:"examples":"linkMiotActionToChannel 3 1 1 8"}
+	CMD_RegisterCommand("linkMiotActionToChannel", MiotMCU_Cmd_LinkAction, NULL);
 
 	addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU started at %i baud", g_baudRate);
 }

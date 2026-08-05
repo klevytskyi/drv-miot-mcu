@@ -12,6 +12,13 @@
 clearIO
 SetFlag 26 1
 
+// NTP must run BEFORE the MIoT driver is useful for timekeeping. The MCU asks
+// "time posix" and we answer from NTP; without it we reply 0 and the MCU keeps
+// re-asking (observed: 6 times in 18 seconds). This is not cosmetic -- the
+// feeder runs its own feeding schedules, so it needs a real clock.
+startDriver NTP
+ntp_timeZoneOfs 3
+
 startDriver MiotMCU
 
 // siid/piid -> channel. Semantics come from controlled captures, not from the
@@ -53,21 +60,30 @@ linkMiotPropertyToChannel 5 2 6
 setChannelType 6 ReadOnly
 setChannelLabel 6 "Last Portions"
 
-// 3/2 indicator light. READ ONLY for now -- the driver has no write-back yet,
-// so a Toggle here would render in HA as a switch that silently does nothing.
-// It becomes a real toggle once setting the channel emits
-// "down set_properties 3 2 <value>".
-linkMiotPropertyToChannel 3 2 7
-setChannelType 7 ReadOnly
+// 3/2 indicator light. The trailing 1 marks it writable, so changing the
+// channel emits "down set_properties 3 2 <value>" and it works as a real
+// switch in Home Assistant.
+linkMiotPropertyToChannel 3 2 7 1 1
+setChannelType 7 Toggle
 setChannelLabel 7 "Indicator Light"
 
 // The MCU never volunteers a full state, it only answers what it is asked.
 miot_pollInterval 10
 
-// Actions have no channel representation yet and must be invoked by hand:
-//   miot_action 3 1 1 <portions>   dispense N portions
-//   miot_action 6 1 1 0            tare the scale
-// They need onHassDiscovery to surface as HA buttons.
+// Actions. Writing the channel invokes the action with the written value, and
+// the driver snaps the channel back to 0 afterwards -- CHANNEL_Set ignores a
+// write that does not change the value, so without that reset "dispense 2"
+// would work exactly once.
 //
+// Dispense N portions: set channel 8 to N.
+linkMiotActionToChannel 3 1 1 8
+setChannelType 8 TextField
+setChannelLabel 8 "Dispense Portions"
+
+// Tare the scale: set channel 9 to 1.
+linkMiotActionToChannel 6 1 1 9
+setChannelType 9 Toggle
+setChannelLabel 9 "Tare Scale"
+
 // Do NOT add `waitFor MQTTState 1` above the mappings: if the broker is ever
 // unreachable it blocks forever and none of this file runs.

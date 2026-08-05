@@ -60,7 +60,7 @@ ENTRY = '''#if ENABLE_DRIVER_MIOTMCU
 	NULL,                                    // appendInformationToHTTPIndexPage
 	MiotMCU_RunFrame,                        // runQuickTick
 	MiotMCU_Shutdown,                        // stopFunction
-	NULL,                                    // onChannelChanged
+	MiotMCU_OnChannelChanged,                // onChannelChanged
 	NULL,                                    // onHassDiscovery
 	false,                                   // loaded
 	},
