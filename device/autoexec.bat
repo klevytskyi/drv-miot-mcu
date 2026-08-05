@@ -70,6 +70,21 @@ setChannelLabel 7 "Indicator Light"
 // The MCU never volunteers a full state, it only answers what it is asked.
 miot_pollInterval 10
 
+// Read the feeding schedule once at boot so the Home Assistant text entity
+// shows the device's real state rather than sitting empty until someone asks.
+//
+// The schedule is a string, so it cannot be a channel (OpenBeken channels are
+// ints). The driver gives it its own entity and its own MQTT topics:
+//   state    <clientId>/schedule/get
+//   command  cmnd/<clientId>/miot_scheduleSet
+//
+// Format: HH:MM,portions,days,enabled  separated by ';'  (days 255 = daily)
+//
+// TIMES ARE UTC. Confirmed by experiment: a schedule written as 20:12 fired at
+// 20:12 real UTC while this module was configured for UTC+3. Convert local ->
+// UTC before writing, or feeds land hours out.
+miot_scheduleGet
+
 // Actions. Writing the channel invokes the action with the written value, and
 // the driver snaps the channel back to 0 afterwards -- CHANNEL_Set ignores a
 // write that does not change the value, so without that reset "dispense 2"

@@ -24,6 +24,10 @@
 #include "drv_miotMCU.h"
 #include "drv_uart.h"
 #include "drv_ntp.h"
+// For the schedule's own Home Assistant discovery entry -- it cannot be a
+// channel, so the driver builds its entity itself.
+#include "../httpserver/hass.h"
+#include "../cJSON/cJSON.h"
 
 // How many siid/piid -> channel mappings we can hold. MIoT allows 64 params
 // per command, but our line buffer caps us long before that.
@@ -122,6 +126,128 @@ static const char *MiotMCU_GetNetState() {
 // Model string reported to the MCU. The real device answers
 // "mova.feeder.q2401"; kept settable so this driver stays vendor-neutral.
 static char g_model[32] = "mova.feeder.q2401";
+
+//
+// ---------------------------------------------------------------- schedules
+//
+// The device keeps its whole feeding schedule in ONE string property as
+// fixed-width 5-byte records, hex encoded and concatenated with no delimiter:
+//
+//     FF 07 00 01 01   ->  every day, 07:00, 1 portion, enabled
+//     |  |  |  |  +-- enabled (00 skipped, 01 active)
+//     |  |  |  +----- portions
+//     |  |  +-------- minute   (plain binary, NOT BCD)
+//     |  +----------- hour     (plain binary: 0x12 = 18)
+//     +-------------- day bitmask (0xFF = every day)
+//
+// Two things about this that are easy to get wrong:
+//
+//  * OpenBeken channels are integers, so a schedule string cannot be a channel.
+//    It gets its own MQTT topic and its own discovery entry instead.
+//  * THE DEVICE FIRES SCHEDULES ON UTC, confirmed by experiment - a schedule
+//    written as 20:12 fired at 20:12 real UTC while the module was configured
+//    for UTC+3. Whatever writes these must convert local time to UTC first.
+//
+// Exchanged with the outside world in a far friendlier form:
+//
+//     HH:MM,portions,days,enabled;HH:MM,portions,days,enabled;...
+//     07:00,1,255,1;12:15,2,255,1
+//
+// with `days` in decimal (255 = every day) so a Home Assistant template can
+// build it without hex fiddling.
+//
+#define MIOTMCU_SCHED_MAX_TEXT	256
+
+static int g_schedSiid = 3;
+static int g_schedPiid = 6;
+// Set while a schedule read is in flight, so `result <siid> <piid> ...` is
+// routed to the decoder instead of the property parser (which would reject it,
+// since the schedule is never part of a polled property list).
+static bool g_bSchedReadPending = false;
+static char g_schedText[MIOTMCU_SCHED_MAX_TEXT] = "";
+// Scratch for building discovery topics; static to keep it off the stack.
+static char g_schedBuf[128];
+
+static int MiotMCU_HexVal(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+//
+// Packed hex -> "HH:MM,portions,days,enabled;..."
+// Returns false if the hex is malformed, rather than emitting half a schedule.
+//
+static bool MiotMCU_DecodeSchedule(const char *hex, char *out, int outSize) {
+	int len, i, n, pos = 0;
+	int b[5], k, hi, lo;
+
+	out[0] = 0;
+	len = (int)strlen(hex);
+	if (len == 0)
+		return true;			// no schedules is a perfectly good answer
+	if (len % 10)
+		return false;			// not a whole number of 5-byte records
+
+	n = len / 10;
+	for (i = 0; i < n; i++) {
+		for (k = 0; k < 5; k++) {
+			hi = MiotMCU_HexVal(hex[i * 10 + k * 2]);
+			lo = MiotMCU_HexVal(hex[i * 10 + k * 2 + 1]);
+			if (hi < 0 || lo < 0)
+				return false;
+			b[k] = (hi << 4) | lo;
+		}
+		// b[0] days, b[1] hour, b[2] minute, b[3] portions, b[4] enabled
+		pos += snprintf(out + pos, outSize - pos, "%s%02i:%02i,%i,%i,%i",
+			i ? ";" : "", b[1], b[2], b[3], b[0], b[4]);
+		if (pos >= outSize - 1)
+			return false;
+	}
+	return true;
+}
+
+//
+// "HH:MM,portions,days,enabled;..." -> packed hex.
+//
+static bool MiotMCU_EncodeSchedule(const char *text, char *out, int outSize) {
+	int hh, mm, portions, days, enabled, pos = 0, consumed;
+	const char *p = text;
+
+	out[0] = 0;
+	while (*p) {
+		while (*p == ' ' || *p == ';')
+			p++;
+		if (!*p)
+			break;
+		days = 255;
+		enabled = 1;
+		portions = 1;
+		if (sscanf(p, "%i:%i,%i,%i,%i%n", &hh, &mm, &portions, &days, &enabled, &consumed) < 5) {
+			// Accept the shorter forms too, so a template can omit the tail.
+			if (sscanf(p, "%i:%i,%i%n", &hh, &mm, &portions, &consumed) < 3)
+				return false;
+		}
+		if (hh < 0 || hh > 23 || mm < 0 || mm > 59)
+			return false;
+		if (portions < 0 || portions > 255 || days < 0 || days > 255)
+			return false;
+		if (pos + 10 >= outSize)
+			return false;
+		pos += snprintf(out + pos, outSize - pos, "%02X%02X%02X%02X%02X",
+			days & 0xFF, hh & 0xFF, mm & 0xFF, portions & 0xFF, enabled ? 1 : 0);
+		p += consumed;
+		while (*p && *p != ';')
+			p++;
+	}
+	return true;
+}
+
+// Publishes the decoded schedule so Home Assistant sees the device's real state.
+static void MiotMCU_PublishSchedule() {
+	MQTT_PublishMain_StringString("schedule", g_schedText, 0);
+}
 
 //
 // Splits a mutable string on spaces, in place. Returns the token count.
@@ -289,6 +415,40 @@ static void MiotMCU_ProcessLine(const char *line) {
 			MiotMCU_SendLine("down none");
 		}
 		return;
+	}
+
+	// The schedule read comes back as `result <siid> <piid> <code> "<hex>"`.
+	// It must be intercepted before the property parser, which would reject it:
+	// the schedule is never part of a polled property list, so no expected pair
+	// would match.
+	if (g_bSchedReadPending && !strncmp(line, "result ", 7)) {
+		int siid = 0, piid = 0, code = 0;
+		const char *q1, *q2;
+
+		if (sscanf(line + 7, "%i %i %i", &siid, &piid, &code) >= 2
+				&& siid == g_schedSiid && piid == g_schedPiid) {
+			MiotMCU_SendLine("ok");
+			g_bSchedReadPending = false;
+			q1 = strchr(line, '"');
+			q2 = q1 ? strrchr(line, '"') : NULL;
+			if (q1 && q2 && q2 > q1) {
+				static char hex[MIOTMCU_SCHED_MAX_TEXT];
+				int n = (int)(q2 - q1 - 1);
+				if (n >= (int)sizeof(hex))
+					n = (int)sizeof(hex) - 1;
+				memcpy(hex, q1 + 1, n);
+				hex[n] = 0;
+				if (MiotMCU_DecodeSchedule(hex, g_schedText, sizeof(g_schedText))) {
+					addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU schedule: %s", g_schedText);
+					MiotMCU_PublishSchedule();
+				}
+				else {
+					addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+						"MiotMCU: schedule hex not a whole number of 5-byte records: %s", hex);
+				}
+			}
+			return;
+		}
 	}
 
 	// result <siid> <piid> <code> [value] ...   -- the answer to our poll
@@ -567,6 +727,85 @@ static commandResult_t MiotMCU_Cmd_LinkProperty(const void* context, const char*
 	return CMD_RES_OK;
 }
 
+// miot_scheduleGet -- ask the device for its schedule; the reply is decoded and
+// published to <clientId>/schedule/get
+static commandResult_t MiotMCU_Cmd_ScheduleGet(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	char tmp[64];
+
+	snprintf(tmp, sizeof(tmp), "down get_properties %i %i", g_schedSiid, g_schedPiid);
+	MiotMCU_QueueDown(tmp);
+	g_bSchedReadPending = true;
+	return CMD_RES_OK;
+}
+
+// miot_scheduleSet HH:MM,portions,days,enabled;...
+// Times are UTC -- the device fires schedules on UTC regardless of the module's
+// configured timezone. Writing replaces the entire list; an empty argument
+// clears it.
+static commandResult_t MiotMCU_Cmd_ScheduleSet(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	static char hex[MIOTMCU_SCHED_MAX_TEXT];
+	char tmp[MIOTMCU_LINE_SIZE];
+
+	if (!MiotMCU_EncodeSchedule(args ? args : "", hex, sizeof(hex))) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+			"MiotMCU: cannot parse schedule '%s'; expected HH:MM,portions[,days[,enabled]] separated by ;", args);
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	if ((int)strlen(hex) + 32 >= (int)sizeof(tmp)) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "MiotMCU: schedule too long for one MIoT line");
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	snprintf(tmp, sizeof(tmp), "down set_properties %i %i \"%s\"", g_schedSiid, g_schedPiid, hex);
+	MiotMCU_QueueDown(tmp);
+	addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU schedule write: %s", hex);
+	// Read it straight back, so what we publish is what the device actually
+	// stored rather than what we hoped it stored.
+	g_bSchedReadPending = true;
+	return CMD_RES_OK;
+}
+
+// miot_scheduleProperty <siid> <piid>   (defaults to 3 6, this feeder's)
+static commandResult_t MiotMCU_Cmd_ScheduleProperty(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	Tokenizer_TokenizeString(args, 0);
+	if (Tokenizer_CheckArgsCountAndPrintWarning(cmd, 2)) {
+		return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+	}
+	g_schedSiid = Tokenizer_GetArgInteger(0);
+	g_schedPiid = Tokenizer_GetArgInteger(1);
+	return CMD_RES_OK;
+}
+
+//
+// Home Assistant discovery for the schedule. It cannot be a channel (channels
+// are ints), so it gets its own `text` entity wired straight to the driver's
+// own command topic: whatever HA writes becomes the argument to
+// miot_scheduleSet.
+//
+void MiotMCU_OnHassDiscovery(const char *topic) {
+	HassDeviceInfo *info;
+	char uniq[HASS_UNIQUE_ID_SIZE];
+
+	// Borrow a relay's device block so the entity lands under the same HA
+	// device as every channel, then override it into a text entity.
+	info = hass_init_device_info(RELAY, 0, "1", "0", 0, "Schedule");
+	if (info == NULL)
+		return;
+
+	cJSON_ReplaceItemInObject(info->root, "name", cJSON_CreateString("Schedule"));
+	snprintf(uniq, sizeof(uniq), "%s_schedule", info->unique_id);
+	cJSON_ReplaceItemInObject(info->root, "uniq_id", cJSON_CreateString(uniq));
+	snprintf(info->channel, sizeof(info->channel), "text/%s/config", uniq);
+
+	snprintf(g_schedBuf, sizeof(g_schedBuf), "%s/schedule/get", CFG_GetMQTTClientId());
+	cJSON_AddStringToObject(info->root, "stat_t", g_schedBuf);
+	snprintf(g_schedBuf, sizeof(g_schedBuf), "cmnd/%s/miot_scheduleSet", CFG_GetMQTTClientId());
+	cJSON_AddStringToObject(info->root, "cmd_t", g_schedBuf);
+	cJSON_AddNumberToObject(info->root, "max", MIOTMCU_SCHED_MAX_TEXT - 1);
+
+	MQTT_QueuePublish(topic, info->channel, hass_build_discovery_json(info), OBK_PUBLISH_FLAG_RETAIN);
+	hass_free_device_info(info);
+}
+
 // miot_pollInterval <seconds>   (0 disables automatic polling)
 static commandResult_t MiotMCU_Cmd_PollInterval(const void* context, const char* cmd, const char* args, int cmdFlags) {
 	Tokenizer_TokenizeString(args, 0);
@@ -669,6 +908,21 @@ void MiotMCU_Init() {
 	//cmddetail:"fn":"MiotMCU_Cmd_LinkAction","file":"driver/drv_miotMCU.c","requires":"",
 	//cmddetail:"examples":"linkMiotActionToChannel 3 1 1 8"}
 	CMD_RegisterCommand("linkMiotActionToChannel", MiotMCU_Cmd_LinkAction, NULL);
+	//cmddetail:{"name":"miot_scheduleGet","args":"",
+	//cmddetail:"descr":"Reads the device schedule and publishes it, decoded, to <clientId>/schedule/get.",
+	//cmddetail:"fn":"MiotMCU_Cmd_ScheduleGet","file":"driver/drv_miotMCU.c","requires":"",
+	//cmddetail:"examples":"miot_scheduleGet"}
+	CMD_RegisterCommand("miot_scheduleGet", MiotMCU_Cmd_ScheduleGet, NULL);
+	//cmddetail:{"name":"miot_scheduleSet","args":"[HH:MM,portions,days,enabled;...]",
+	//cmddetail:"descr":"Replaces the whole device schedule. Times are UTC - the device fires schedules on UTC whatever the module timezone. days is a decimal bitmask, 255 = every day. An empty argument clears all schedules.",
+	//cmddetail:"fn":"MiotMCU_Cmd_ScheduleSet","file":"driver/drv_miotMCU.c","requires":"",
+	//cmddetail:"examples":"miot_scheduleSet 07:00,1,255,1;18:30,2,255,1"}
+	CMD_RegisterCommand("miot_scheduleSet", MiotMCU_Cmd_ScheduleSet, NULL);
+	//cmddetail:{"name":"miot_scheduleProperty","args":"[SIID] [PIID]",
+	//cmddetail:"descr":"Which property holds the packed schedule list. Defaults to 3 6, as on the MOVA PF10 Pro.",
+	//cmddetail:"fn":"MiotMCU_Cmd_ScheduleProperty","file":"driver/drv_miotMCU.c","requires":"",
+	//cmddetail:"examples":"miot_scheduleProperty 3 6"}
+	CMD_RegisterCommand("miot_scheduleProperty", MiotMCU_Cmd_ScheduleProperty, NULL);
 
 	addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU started at %i baud", g_baudRate);
 }
