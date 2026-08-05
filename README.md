@@ -75,6 +75,23 @@ reboot
 startDriver MiotMCU
 ```
 
+### Making it survive a reboot
+
+`startDriver` is not persistent. Put [`device/autoexec.bat`](device/autoexec.bat)
+into the device's LittleFS and OpenBeken runs it at every boot:
+
+```bash
+curl -X POST --data-binary @device/autoexec.bat http://<device>/api/lfs/autoexec.bat
+curl http://<device>/api/lfs/autoexec.bat        # read back to verify
+```
+
+A successful write answers `{"fname":"autoexec.bat","size":995}`. A 404 on the read
+means the build has no LittleFS.
+
+> **A software `reboot` re-samples GPIO8.** If your boot-mode line is still wired,
+> hold it low across the reboot or the module comes back in the ROM downloader
+> instead of on the network.
+
 Test with no hardware attached:
 
 ```
