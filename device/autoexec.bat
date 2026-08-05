@@ -75,10 +75,14 @@ miot_pollInterval 10
 // write that does not change the value, so without that reset "dispense 2"
 // would work exactly once.
 //
-// Dispense N portions: set channel 8 to N.
+// Dispense N portions. Enum renders as a Home Assistant *select*, which is far
+// clearer than a free-text box. The 0:Idle option matters: the driver snaps
+// action channels back to 0 after firing, and without a label for 0 the select
+// would sit in an invalid state between dispenses.
 linkMiotActionToChannel 3 1 1 8
-setChannelType 8 TextField
-setChannelLabel 8 "Dispense Portions"
+setChannelType 8 Enum
+SetChannelEnum 8 0:Idle "1:1 portion" "2:2 portions" "3:3 portions" "4:4 portions" "5:5 portions" "6:6 portions"
+setChannelLabel 8 "Dispense"
 
 // Tare the scale: set channel 9 to 1.
 linkMiotActionToChannel 6 1 1 9
