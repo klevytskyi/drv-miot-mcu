@@ -79,6 +79,39 @@ APP_VERSION="${APP_VERSION:-dev_$(date +%Y%m%d_%H%M%S)}"
 # Makefile writes into output/$APP_VERSION - keep the same layout.
 if [ -n "$VARIANT" ]; then APP_VERSION="${APP_VERSION}_${VARIANT}"; fi
 JOBS="${JOBS:-$(nproc)}"
+# JEDEC id of the SPI flash on the target module. Zbit ZB25Q16B = the X-C13SG.
+FLASH_ID="${FLASH_ID:-5e4015}"
+
+# Teaching the SDK about a flash chip takes TWO edits, and doing only the
+# first silently changes nothing:
+#
+#   1. image_conf/bl602/flash_select/<part>_<id>.conf  -- the chip parameters.
+#      Confs for ~65 parts already ship under tools/flash_tool/, just not in
+#      the directory that image generation reads.
+#   2. image_conf/bl602/eflash_loader_cfg.conf, key [FLASH_CFG] flash_id --
+#      the comma-separated list flash_build.py actually iterates
+#      (bl_flash_loader_list). flash_select/ is only consulted for ids that
+#      appear here, so an unlisted conf is dead weight.
+#
+# Stock ships GigaDevice + Winbond only.
+FS_DIR="sdk/OpenBL602/image_conf/bl602/flash_select"
+FS_SRC="sdk/OpenBL602/tools/flash_tool/utils/flash/bl602"
+EL_CFG="sdk/OpenBL602/image_conf/bl602/eflash_loader_cfg.conf"
+
+if [ -d "$FS_DIR" ] && ! ls "$FS_DIR" 2>/dev/null | grep -q "_${FLASH_ID}\.conf$"; then
+    CONF="$(ls "$FS_SRC" 2>/dev/null | grep "_${FLASH_ID}\.conf$" | head -1)"
+    if [ -n "$CONF" ]; then
+        cp -f "$FS_SRC/$CONF" "$FS_DIR/$CONF"
+        echo ">> added $CONF to flash_select (flash id $FLASH_ID)"
+    else
+        echo ">> WARNING: no conf for flash id $FLASH_ID in $FS_SRC"
+    fi
+fi
+
+if [ -f "$EL_CFG" ] && ! grep -qE "^flash_id[[:space:]]*=.*${FLASH_ID}" "$EL_CFG"; then
+    sed -i -E "s/^(flash_id[[:space:]]*=[[:space:]]*)(.*)$/\1\2,${FLASH_ID}/" "$EL_CFG"
+    echo ">> added $FLASH_ID to flash_id list: $(grep -E '^flash_id' "$EL_CFG")"
+fi
 
 if [ "${CLEAN_BUILD:-0}" = "1" ]; then
     echo ">> clean: removing $SDK_APP/build_out"
@@ -100,9 +133,30 @@ if [ -d "$OUT" ] && [ -w "$OUT" ]; then
     cp -f "output/$APP_VERSION/"OpenBL602_* "$DEST/" 2>/dev/null || true
     # ... plus the whole-flash image, which `make bins` produces but the
     # OpenBeken Makefile never copies out. Handy for a blank/bricked module.
-    for w in "$SDK_APP"/build_out/whole_*.bin; do
-        [ -e "$w" ] && cp -f "$w" "$DEST/OpenBL602_${APP_VERSION}_whole_flash.bin"
-    done
+    #
+    # The SDK emits ONE whole-flash image per flash chip listed in
+    # image_conf/<chip>/flash_select/, named by JEDEC id. Picking the wrong one
+    # gives an image whose boot headers describe someone else's flash: the
+    # loader refuses it, and if you force it past that the module writes and
+    # verifies cleanly, then boots to silence. Select explicitly.
+    #
+    # FLASH_ID defaults to this project's module (Zbit ZB25Q16B on the
+    # X-C13SG). Copy the matching .conf from
+    # sdk/OpenBL602/tools/flash_tool/utils/flash/bl602/ into
+    # image_conf/bl602/flash_select/ if the build does not already emit it.
+    W="$SDK_APP/build_out/whole_dts40M_pt2M_boot2release_${FLASH_ID}.bin"
+    if [ -e "$W" ]; then
+        cp -f "$W" "$DEST/OpenBL602_${APP_VERSION}_whole_flash.bin"
+        echo ">> whole-flash image for flash id $FLASH_ID"
+    else
+        echo ">> WARNING: no whole-flash image for flash id '$FLASH_ID'."
+        echo ">> The build emitted:"
+        for w in "$SDK_APP"/build_out/whole_*.bin; do
+            [ -e "$w" ] && echo ">>   $(basename "$w")"
+        done
+        echo ">> Not copying one out -- an image for the wrong flash chip is"
+        echo ">> worse than none, because it fails silently after a clean write."
+    fi
     echo ">> artifacts in $DEST:"
     ls -la "$DEST"
 else

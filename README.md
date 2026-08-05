@@ -131,10 +131,48 @@ the flash image, so rebuild after changing it.
 Making `HAL_UART_Init` honour its own override arguments on BL602 would be a
 worthwhile upstream fix — the signature already promises it.
 
+## Two build traps that cost a day
+
+Both produce an image that flashes and SHA256-verifies perfectly and then never runs.
+Neither announces itself.
+
+**The build silently reuses stale artifacts.** Without `--clean-build` the SDK will
+repackage a previous compile — new `APP_VERSION`, same binary. This was caught only
+because `USER_SW_VER` is compiled in: the image carried the *previous* build's version
+string and zero occurrences of the current one, meaning the driver under development
+had never been compiled in at all. Cheap check after every build:
+
+```bash
+strings -a OpenBL602_<ver>.bin | grep -c <ver>     # must be > 0
+```
+
+**The SDK emits one whole-flash image per flash chip, and shipping the wrong one fails
+silently.** Images are named by JEDEC id; stock covers only GigaDevice and Winbond.
+Flash a Winbond image onto a Zbit part and boot2 comes up but the app never does — no
+console, no AP, indistinguishable from a dead module. Patching the boot header gets it
+past the loader's validation and changes nothing, because boot2 and the app carry
+their own flash support.
+
+Teaching the SDK a new chip takes **two** edits; doing only the first changes nothing:
+
+1. `image_conf/bl602/flash_select/<part>_<id>.conf` — chip parameters. Confs for ~65
+   parts already ship under `tools/flash_tool/utils/flash/bl602/`, just not where
+   image generation looks.
+2. `image_conf/bl602/eflash_loader_cfg.conf`, key `flash_id` — the comma-separated
+   list `flash_build.py` actually iterates. `flash_select/` is consulted **only** for
+   ids in this list.
+
+`docker/build.sh --flash-id ID` does both (default `5e4015`, the Zbit ZB25Q16B on the
+reference module) and refuses to export a mismatched image rather than shipping one
+that fails silently.
+
 ## Platform notes (BL602)
 
 - `HAL_UART_Init` opens the fd **once**, so the baud rate cannot be changed at
   runtime. Init at 115200 and leave it.
+- The log console is `ttyS0` at **2000000** baud on GPIO7/GPIO16. Marginal over
+  flying leads — expect corrupted lines; fine for confirming health, not for a
+  console session.
 - Config flag **26** (`OBK_FLAG_USE_SECONDARY_UART`) selects `/dev/ttyS1` over
   `/dev/ttyS0`. Without it the driver collides with the log console.
 - The quick tick runs at ~40 Hz, eight times the MCU's poll rate, so worst-case reply

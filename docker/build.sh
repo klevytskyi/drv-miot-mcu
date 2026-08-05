@@ -19,6 +19,7 @@ APP_VERSION=""
 VARIANT=""
 JOBS=""
 CLEAN_BUILD=0
+FLASH_ID="${FLASH_ID:-5e4015}"   # Zbit ZB25Q16B on the X-C13SG module
 DO_SHELL=0
 DO_CLONE=0
 DO_CHECK=0
@@ -36,6 +37,10 @@ Build:
   --clone          git clone OpenBK7231T_App into --src if it is not there yet
   --version VER    APP_VERSION string (default: dev_<timestamp>)
   --variant NAME   "" (default) or "berry" - the two BL602 rows in upstream CI
+  --flash-id ID    JEDEC id of the module's SPI flash (default 5e4015, the Zbit
+                   ZB25Q16B on the X-C13SG). The SDK emits one whole-flash image
+                   per chip; exporting the wrong one yields an image that writes
+                   and verifies cleanly, then boots to silence.
   --jobs N         parallel jobs for the outer make. Note the OpenBeken Makefile
                    hardcodes `-j $(nproc)` for the SDK build itself, so to really
                    throttle it, limit the container instead (docker --cpus).
@@ -80,6 +85,7 @@ while [ $# -gt 0 ]; do
         --version)     APP_VERSION="$2"; shift 2 ;;
         --variant)     VARIANT="$2"; shift 2 ;;
         --jobs|-j)     JOBS="$2"; shift 2 ;;
+        --flash-id)    FLASH_ID="$2"; shift 2 ;;
         --clone)       DO_CLONE=1; shift ;;
         --clean-build) CLEAN_BUILD=1; shift ;;
         --shell)       DO_SHELL=1; shift ;;
@@ -153,6 +159,7 @@ RUN_ARGS=(
 [ -n "$APP_VERSION" ] && RUN_ARGS+=(-e "APP_VERSION=$APP_VERSION")
 [ -n "$VARIANT" ]     && RUN_ARGS+=(-e "VARIANT=$VARIANT")
 [ -n "$JOBS" ]        && RUN_ARGS+=(-e "JOBS=$JOBS")
+[ -n "$FLASH_ID" ]    && RUN_ARGS+=(-e "FLASH_ID=$FLASH_ID")
 
 if [ "$DO_SHELL" = "1" ]; then
     exec docker run -it "${RUN_ARGS[@]}" "$IMAGE" bash
