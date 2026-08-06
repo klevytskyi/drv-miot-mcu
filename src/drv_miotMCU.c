@@ -58,10 +58,41 @@ static int g_lineLen = 0;
 // Set when a line exceeded the buffer; we then skip bytes until the next CR
 static bool g_bLineOverflow = false;
 
-// One pending "down ..." payload, sent on the next get_down poll. The MCU
-// keeps only one request in flight, so a single slot is enough for now.
-static char g_pendingDown[MIOTMCU_LINE_SIZE];
-static bool g_bHasPendingDown = false;
+// Outbound queue of "down ..." payloads, one delivered per get_down poll.
+//
+// This was a single slot, which silently destroyed whatever was already queued:
+// the MCU polls at ~5 Hz, so anything queued sits for up to 200 ms, and two
+// Home Assistant writes landing in that window meant the first was lost while
+// its caller had already been told CMD_RES_OK. Losing an operator's dispense
+// without a word is not acceptable on a feeder.
+//
+// Each entry also carries the transaction state that belongs to it. Previously
+// that state (g_queriedCount, the schedule phase) was set when a command was
+// QUEUED, so a later command displacing it left the parser expecting a reply to
+// something that was never sent -- a straight protocol desync.
+#define MIOTMCU_TX_DEPTH		4
+
+typedef enum miotTxKind_e {
+	MIOT_TX_PLAIN = 0,		// nothing to track
+	MIOT_TX_POLL,			// expect a result matching `queried`
+	MIOT_TX_SCHED_WRITE,	// expect a bare result ack, then read back
+	MIOT_TX_SCHED_READ,		// expect a result carrying the quoted schedule
+} miotTxKind_t;
+
+typedef struct miotTx_s {
+	char line[MIOTMCU_LINE_SIZE];
+	miotTxKind_t kind;
+	int queried[MIOTMCU_MAX_PROPS][2];
+	int queriedCount;
+} miotTx_t;
+
+static miotTx_t g_tx[MIOTMCU_TX_DEPTH];
+static int g_txHead = 0, g_txTail = 0, g_txCount = 0;
+
+// Forward declaration: the schedule write-ack handler queues the read-back
+// before this is defined.
+static bool MiotMCU_QueueDownEx(const char *s, miotTxKind_t kind,
+		const int queried[][2], int queriedCount);
 
 // Counters, handy while reverse engineering
 static int g_stat_linesReceived = 0;
@@ -93,6 +124,15 @@ typedef struct miotAction_s {
 	int aiid;
 	int piid;
 	int channel;
+	// The argument to send. -1 means "whatever the channel was set to", which
+	// suits dispense (the value IS the portion count). Tare is the opposite:
+	// it is documented as `down action 6 1 1 0`, a fixed 0, and there was no
+	// way to express that -- a toggle wrote 1, sending `6 1 1 1`, and writing 0
+	// was swallowed by the momentary-reset guard. So tare could never actually
+	// be sent: a control that silently did nothing.
+	int fixedVal;
+	int minVal;
+	int maxVal;
 } miotAction_t;
 
 static miotAction_t g_actions[MIOTMCU_MAX_PROPS];
@@ -102,7 +142,7 @@ static int g_actionCount = 0;
 // CHANNEL_Set below re-enters us through onChannelChanged and we would send
 // the value we just received straight back as a set_properties, on every
 // single poll.
-static bool g_bApplyingFromMcu = false;
+static int g_applyingFromMcu = 0;
 
 // The (siid, piid) pairs of the get_properties currently in flight, in the
 // order we asked for them. Parsing `result` REQUIRES this: see
@@ -156,14 +196,28 @@ static char g_model[32] = "mova.feeder.q2401";
 // with `days` in decimal (255 = every day) so a Home Assistant template can
 // build it without hex fiddling.
 //
-#define MIOTMCU_SCHED_MAX_TEXT	256
+// Must hold the decoded form of everything the device can store. A 512 byte
+// MIoT line fits ~48 records; each decodes to at most 16 text bytes
+// ("07:00,255,255,1;"), so size for that rather than the 256 that silently
+// truncated at 18 records.
+#define MIOTMCU_SCHED_MAX_TEXT	768
+
+// Which event carries "a feed completed". 5/1 on this feeder.
+static int g_feedSiid = 5;
+static int g_feedEiid = 1;
 
 static int g_schedSiid = 3;
 static int g_schedPiid = 6;
-// Set while a schedule read is in flight, so `result <siid> <piid> ...` is
-// routed to the decoder instead of the property parser (which would reject it,
-// since the schedule is never part of a polled property list).
-static bool g_bSchedReadPending = false;
+// Which schedule transaction is actually ON THE WIRE. Set when the command is
+// SENT, not when it is queued.
+//
+// This was a single "read pending" boolean armed at queue time, and it was
+// wrong in a way that silently lost feeding schedules: a set_properties is
+// acked by the MCU with a bare `result 3 6 0`, which matched the read handler,
+// cleared the flag, found no quoted value and returned. The read-back never
+// happened, so Home Assistant kept showing the OLD schedule. Editing from that
+// stale text then wrote it back and deleted whatever had been added.
+static miotTxKind_t g_schedPhase = MIOT_TX_PLAIN;
 static char g_schedText[MIOTMCU_SCHED_MAX_TEXT] = "";
 // Scratch for building discovery topics; static to keep it off the stack.
 static char g_schedBuf[128];
@@ -199,7 +253,17 @@ static bool MiotMCU_DecodeSchedule(const char *hex, char *out, int outSize) {
 				return false;
 			b[k] = (hi << 4) | lo;
 		}
-		// b[0] days, b[1] hour, b[2] minute, b[3] portions, b[4] enabled
+		// b[0] days, b[1] hour, b[2] minute, b[3] portions, b[4] enabled.
+		// Validate against the SAME ranges encode accepts, so a value we
+		// publish can always be written back unchanged. Without this, an
+		// enabled byte of 02 decodes as 2 and re-encodes as 1, quietly
+		// rewriting the device's own data on the next round trip.
+		if (b[1] > 23 || b[2] > 59 || b[3] < 1 || b[4] > 1) {
+			addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+				"MiotMCU: device schedule record %i is out of range (%02X %02X %02X %02X %02X)",
+				i, b[0], b[1], b[2], b[3], b[4]);
+			return false;
+		}
 		pos += snprintf(out + pos, outSize - pos, "%s%02i:%02i,%i,%i,%i",
 			i ? ";" : "", b[1], b[2], b[3], b[0], b[4]);
 		if (pos >= outSize - 1)
@@ -211,9 +275,44 @@ static bool MiotMCU_DecodeSchedule(const char *hex, char *out, int outSize) {
 //
 // "HH:MM,portions,days,enabled;..." -> packed hex.
 //
+// Reads a decimal integer, advancing *pp. Returns false if there is no digit.
+// Deliberately hand-rolled: sscanf's %i treats a leading zero as octal, so
+// "08:00" and "09:00" failed to parse at all, and its partial-match behaviour
+// left fields half-assigned.
+static bool MiotMCU_ParseInt(const char **pp, int *out) {
+	const char *p = *pp;
+	int v = 0, n = 0;
+
+	while (*p >= '0' && *p <= '9') {
+		v = v * 10 + (*p - '0');
+		if (v > 100000)
+			return false;			// absurd; bail rather than overflow
+		p++; n++;
+	}
+	if (!n)
+		return false;
+	*out = v;
+	*pp = p;
+	return true;
+}
+
+//
+// "HH:MM,portions[,days[,enabled]]" repeated, ';' separated -> packed hex.
+//
+// STRICT on purpose. The previous sscanf version accepted trailing garbage and,
+// worse, silently substituted defaults when a field failed to parse:
+//
+//   "07:00,1,62"          -> days 62 DISCARDED, programmed as every day
+//   "07:00,1,255,disabled"-> enabled defaulted to 1, arming a schedule the
+//                            user had explicitly disabled
+//
+// Both turn a user's stated intent into extra feedings, which is the wrong way
+// for a feeder to fail. Anything not fully understood is now rejected outright.
+//
 static bool MiotMCU_EncodeSchedule(const char *text, char *out, int outSize) {
-	int hh, mm, portions, days, enabled, pos = 0, consumed;
+	int hh, mm, portions, days, enabled;
 	const char *p = text;
+	int pos = 0;
 
 	out[0] = 0;
 	while (*p) {
@@ -221,32 +320,52 @@ static bool MiotMCU_EncodeSchedule(const char *text, char *out, int outSize) {
 			p++;
 		if (!*p)
 			break;
-		days = 255;
-		enabled = 1;
-		portions = 1;
-		if (sscanf(p, "%i:%i,%i,%i,%i%n", &hh, &mm, &portions, &days, &enabled, &consumed) < 5) {
-			// Accept the shorter forms too, so a template can omit the tail.
-			if (sscanf(p, "%i:%i,%i%n", &hh, &mm, &portions, &consumed) < 3)
-				return false;
+
+		days = 255;			// documented default: every day
+		enabled = 1;		// documented default: active
+
+		if (!MiotMCU_ParseInt(&p, &hh)) return false;
+		if (*p++ != ':')    return false;
+		if (!MiotMCU_ParseInt(&p, &mm)) return false;
+		if (*p++ != ',')    return false;
+		if (!MiotMCU_ParseInt(&p, &portions)) return false;
+		if (*p == ',') {
+			p++;
+			if (!MiotMCU_ParseInt(&p, &days)) return false;
+			if (*p == ',') {
+				p++;
+				if (!MiotMCU_ParseInt(&p, &enabled)) return false;
+			}
 		}
+		// Nothing but a separator may follow a record. This is what rejects
+		// "07:00,1junk" and "07:00,1,255,disabled" instead of guessing.
+		while (*p == ' ')
+			p++;
+		if (*p && *p != ';')
+			return false;
+
 		if (hh < 0 || hh > 23 || mm < 0 || mm > 59)
 			return false;
-		if (portions < 0 || portions > 255 || days < 0 || days > 255)
+		if (portions < 1 || portions > 255)
+			return false;		// 0 portions is not a schedule, it is a mistake
+		if (days < 0 || days > 255)
+			return false;
+		if (enabled != 0 && enabled != 1)
 			return false;
 		if (pos + 10 >= outSize)
 			return false;
+
 		pos += snprintf(out + pos, outSize - pos, "%02X%02X%02X%02X%02X",
-			days & 0xFF, hh & 0xFF, mm & 0xFF, portions & 0xFF, enabled ? 1 : 0);
-		p += consumed;
-		while (*p && *p != ';')
-			p++;
+			days, hh, mm, portions, enabled);
 	}
 	return true;
 }
 
 // Publishes the decoded schedule so Home Assistant sees the device's real state.
 static void MiotMCU_PublishSchedule() {
-	MQTT_PublishMain_StringString("schedule", g_schedText, 0);
+	// Retained: otherwise Home Assistant shows an empty schedule after any HA
+	// restart until someone happens to re-read it from the device.
+	MQTT_PublishMain_StringString("schedule", g_schedText, OBK_PUBLISH_FLAG_RETAIN);
 }
 
 //
@@ -331,9 +450,9 @@ static void MiotMCU_ApplyValue(int siid, int piid, int value) {
 		if (g_props[i].siid == siid && g_props[i].piid == piid) {
 			if (g_props[i].divider > 1)
 				value = value / g_props[i].divider;
-			g_bApplyingFromMcu = true;
+			g_applyingFromMcu++;
 			CHANNEL_Set(g_props[i].channel, value, 0);
-			g_bApplyingFromMcu = false;
+			g_applyingFromMcu--;
 			addLogAdv(LOG_DEBUG, LOG_FEATURE_TUYAMCU,
 				"MiotMCU %i/%i -> channel %i = %i", siid, piid, g_props[i].channel, value);
 			return;
@@ -346,14 +465,15 @@ static void MiotMCU_ApplyValue(int siid, int piid, int value) {
 // because the `result` parser cannot work without it.
 //
 static void MiotMCU_PollProperties() {
-	char line[MIOTMCU_LINE_SIZE];
-	int i, len, add;
+	static char line[MIOTMCU_LINE_SIZE];
+	static int pendingPairs[MIOTMCU_MAX_PROPS][2];
+	int i, len, add, pending;
 
 	if (g_propCount == 0)
 		return;
 
 	len = snprintf(line, sizeof(line), "down get_properties");
-	g_queriedCount = 0;
+	pending = 0;
 	for (i = 0; i < g_propCount; i++) {
 		add = snprintf(line + len, sizeof(line) - len, " %i %i",
 			g_props[i].siid, g_props[i].piid);
@@ -362,11 +482,11 @@ static void MiotMCU_PollProperties() {
 		if (add < 0 || len + add >= (int)sizeof(line))
 			break;
 		len += add;
-		g_queried[g_queriedCount][0] = g_props[i].siid;
-		g_queried[g_queriedCount][1] = g_props[i].piid;
-		g_queriedCount++;
+		pendingPairs[pending][0] = g_props[i].siid;
+		pendingPairs[pending][1] = g_props[i].piid;
+		pending++;
 	}
-	MiotMCU_QueueDown(line);
+	MiotMCU_QueueDownEx(line, MIOT_TX_POLL, pendingPairs, pending);
 }
 
 //
@@ -385,12 +505,50 @@ static void MiotMCU_SendLine(const char *s) {
 }
 
 //
-// Queues a "down ..." payload for the next poll. Worst case latency is one
-// MCU poll interval, so about 200 ms.
+// Queues a "down ..." payload for a future poll. Worst case latency is one MCU
+// poll interval per queued entry, so about 200 ms each.
 //
-void MiotMCU_QueueDown(const char *s) {
-	snprintf(g_pendingDown, sizeof(g_pendingDown), "%s", s);
-	g_bHasPendingDown = true;
+// Returns false, and queues NOTHING, if the queue is full or the line does not
+// fit. Both used to be silent: an over-long line was truncated by snprintf and
+// then sent as though complete, which for a raw miot_send could mean a
+// different command reaching the MCU than the operator typed.
+//
+static bool MiotMCU_QueueDownEx(const char *s, miotTxKind_t kind,
+		const int queried[][2], int queriedCount) {
+	miotTx_t *e;
+	int i;
+
+	if ((int)strlen(s) + 1 > MIOTMCU_LINE_SIZE) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+			"MiotMCU: line of %i bytes exceeds the %i byte MIoT limit, refusing to send a truncated command",
+			(int)strlen(s), MIOTMCU_LINE_SIZE - 1);
+		return false;
+	}
+	if (g_txCount >= MIOTMCU_TX_DEPTH) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+			"MiotMCU: outbound queue full (%i), dropping: %s", MIOTMCU_TX_DEPTH, s);
+		return false;
+	}
+	e = &g_tx[g_txTail];
+	snprintf(e->line, sizeof(e->line), "%s", s);
+	e->kind = kind;
+	e->queriedCount = 0;
+	if (queried && queriedCount > 0) {
+		if (queriedCount > MIOTMCU_MAX_PROPS)
+			queriedCount = MIOTMCU_MAX_PROPS;
+		for (i = 0; i < queriedCount; i++) {
+			e->queried[i][0] = queried[i][0];
+			e->queried[i][1] = queried[i][1];
+		}
+		e->queriedCount = queriedCount;
+	}
+	g_txTail = (g_txTail + 1) % MIOTMCU_TX_DEPTH;
+	g_txCount++;
+	return true;
+}
+
+bool MiotMCU_QueueDown(const char *s) {
+	return MiotMCU_QueueDownEx(s, MIOT_TX_PLAIN, NULL, 0);
 }
 
 //
@@ -406,10 +564,31 @@ static void MiotMCU_ProcessLine(const char *line) {
 	addLogAdv(LOG_DEBUG, LOG_FEATURE_TUYAMCU, "MiotMCU RX: %s", line);
 
 	// The poll. This is by far the most common line.
-	if (!strncmp(line, "get_down", 8)) {
-		if (g_bHasPendingDown) {
-			MiotMCU_SendLine(g_pendingDown);
-			g_bHasPendingDown = false;
+	// EXACT match, deliberately. This was strncmp(line, "get_down", 8), which
+	// matches any line merely *starting* with those 8 bytes -- so a corrupted
+	// or unexpected line ("get_downX", or a framing glitch that happens to
+	// begin that way) would release whatever action is queued. On a device
+	// that dispenses food into a real animal's bowl, an unrecognised line must
+	// fail closed and hold the queue, never fire it.
+	if (!strcmp(line, "get_down")) {
+		if (g_txCount > 0) {
+			miotTx_t *e = &g_tx[g_txHead];
+			int i;
+
+			// Bind the transaction state to what we are ACTUALLY sending, now.
+			if (e->kind == MIOT_TX_POLL) {
+				for (i = 0; i < e->queriedCount; i++) {
+					g_queried[i][0] = e->queried[i][0];
+					g_queried[i][1] = e->queried[i][1];
+				}
+				g_queriedCount = e->queriedCount;
+			}
+			if (e->kind == MIOT_TX_SCHED_READ || e->kind == MIOT_TX_SCHED_WRITE)
+				g_schedPhase = e->kind;
+
+			MiotMCU_SendLine(e->line);
+			g_txHead = (g_txHead + 1) % MIOTMCU_TX_DEPTH;
+			g_txCount--;
 		}
 		else {
 			MiotMCU_SendLine("down none");
@@ -421,14 +600,31 @@ static void MiotMCU_ProcessLine(const char *line) {
 	// It must be intercepted before the property parser, which would reject it:
 	// the schedule is never part of a polled property list, so no expected pair
 	// would match.
-	if (g_bSchedReadPending && !strncmp(line, "result ", 7)) {
+	if (g_schedPhase != MIOT_TX_PLAIN && !strncmp(line, "result ", 7)) {
 		int siid = 0, piid = 0, code = 0;
 		const char *q1, *q2;
 
-		if (sscanf(line + 7, "%i %i %i", &siid, &piid, &code) >= 2
+		if (sscanf(line + 7, "%d %d %d", &siid, &piid, &code) >= 2
 				&& siid == g_schedSiid && piid == g_schedPiid) {
 			MiotMCU_SendLine("ok");
-			g_bSchedReadPending = false;
+
+			// The write is acked with a bare `result <siid> <piid> 0`. Only NOW
+			// is it safe to ask for the value back -- queueing the read
+			// alongside the write would have needed two slots and, before the
+			// queue existed, simply destroyed the write.
+			if (g_schedPhase == MIOT_TX_SCHED_WRITE) {
+				char rd[64];
+				g_schedPhase = MIOT_TX_PLAIN;
+				if (code != 0) {
+					addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+						"MiotMCU: device rejected the schedule write, code %i", code);
+					return;
+				}
+				snprintf(rd, sizeof(rd), "down get_properties %i %i", g_schedSiid, g_schedPiid);
+				MiotMCU_QueueDownEx(rd, MIOT_TX_SCHED_READ, NULL, 0);
+				return;
+			}
+			g_schedPhase = MIOT_TX_PLAIN;
 			q1 = strchr(line, '"');
 			q2 = q1 ? strrchr(line, '"') : NULL;
 			if (q1 && q2 && q2 > q1) {
@@ -512,8 +708,47 @@ static void MiotMCU_ProcessLine(const char *line) {
 	// On this device siid 5 eiid 1 is the feed event, carrying trigger
 	// (2 = app, 4 = button), portions and a timestamp.
 	if (!strncmp(line, "event_occured ", 14)) {
+		static char work[MIOTMCU_LINE_SIZE];
+		static char *tok[MIOTMCU_MAX_TOKENS];
+		int nTok, i, siid = 0, eiid = 0, trigger = 0, portions = 0;
+		unsigned int ts = 0;
+
 		MiotMCU_SendLine("ok");
 		addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU event: %s", line + 14);
+
+		// A feed event is the single most useful thing on this link: it says a
+		// feed HAPPENED and who caused it. It used to be logged and dropped,
+		// which left Home Assistant unable to see a repeat feed at all --
+		// CHANNEL_Set returns early when a value is unchanged, so two
+		// consecutive 1-portion feeds never move `last portions` and never
+		// publish, and any automation watching that entity misses the second.
+		//
+		// event_occured <siid> <eiid> <piid> <val> ...
+		snprintf(work, sizeof(work), "%s", line + 14);
+		nTok = MiotMCU_Tokenize(work, tok, MIOTMCU_MAX_TOKENS);
+		if (nTok >= 2) {
+			siid = atoi(tok[0]);
+			eiid = atoi(tok[1]);
+			for (i = 2; i + 1 < nTok; i += 2) {
+				int piid = atoi(tok[i]);
+				if (piid == 1) trigger = atoi(tok[i + 1]);
+				else if (piid == 2) portions = atoi(tok[i + 1]);
+				else if (piid == 3) ts = (unsigned int)strtoul(tok[i + 1], NULL, 10);
+			}
+		}
+		if (siid == g_feedSiid && eiid == g_feedEiid) {
+			const char *src =
+				trigger == 2 ? "app" :
+				trigger == 3 ? "schedule" :
+				trigger == 4 ? "button" : "unknown";
+			// NB: the device's own timestamp is NOT wall clock -- it comes back
+			// offset by the configured timezone. Passed through for reference
+			// only; consumers should use arrival time.
+			snprintf(g_schedBuf, sizeof(g_schedBuf),
+				"{\"event_type\":\"fed\",\"trigger\":\"%s\",\"portions\":%i,\"device_ts\":%u}",
+				src, portions, ts);
+			MQTT_PublishMain_StringString("feed", g_schedBuf, 0);
+		}
 		return;
 	}
 
@@ -525,10 +760,19 @@ static void MiotMCU_ProcessLine(const char *line) {
 	}
 	if (!strncmp(line, "time", 4)) {
 		char tmp[48];
+		// Only answer once NTP actually has the time. Before sync,
+		// NTP_GetCurrentTime() returns 0 and we were handing the MCU epoch 0 --
+		// 1970 -- which it would happily use to decide when to run its feeding
+		// schedules. A bare ack instead leaves the MCU asking again, which it
+		// does until satisfied, and it keeps whatever clock it already had.
+		if (!NTP_IsTimeSynced()) {
+			MiotMCU_SendLine("ok");
+			return;
+		}
 		// "<unix seconds> <utc offset seconds>", as the stock module answers.
 		snprintf(tmp, sizeof(tmp), "%u %i",
 			(unsigned int)NTP_GetCurrentTimeWithoutOffset(),
-			(int)(NTP_GetCurrentTime() - NTP_GetCurrentTimeWithoutOffset()));
+			NTP_GetTimesZoneOfsSeconds());
 		MiotMCU_SendLine(tmp);
 		return;
 	}
@@ -585,12 +829,12 @@ void MiotMCU_RunFrame() {
 
 void MiotMCU_RunEverySecond() {
 	addLogAdv(LOG_EXTRADEBUG, LOG_FEATURE_TUYAMCU,
-		"MiotMCU rx=%i tx=%i pending=%i", g_stat_linesReceived, g_stat_linesSent, g_bHasPendingDown);
+		"MiotMCU rx=%i tx=%i queued=%i", g_stat_linesReceived, g_stat_linesSent, g_txCount);
 
 	// The MCU only ever answers what it is asked, so poll for the mapped
 	// properties. Skip if something is already queued, so an operator command
 	// issued from HA or the console is never displaced by a routine poll.
-	if (g_pollIntervalSec > 0 && g_propCount > 0 && !g_bHasPendingDown) {
+	if (g_pollIntervalSec > 0 && g_propCount > 0 && g_txCount == 0) {
 		g_pollCounter++;
 		if (g_pollCounter >= g_pollIntervalSec) {
 			g_pollCounter = 0;
@@ -610,24 +854,43 @@ void MiotMCU_OnChannelChanged(int ch, int val) {
 
 	// Our own poll results come back through here too. Sending them onwards
 	// would turn every read into a write.
-	if (g_bApplyingFromMcu)
+	// Counter, not a flag: a nested CHANNEL_Set would otherwise clear the
+	// outer guard on the way out and expose the rest of the update as a write.
+	if (g_applyingFromMcu > 0)
 		return;
 
 	for (i = 0; i < g_actionCount; i++) {
 		if (g_actions[i].channel == ch) {
+			int arg;
+
 			if (val == 0)
 				return;			// our own reset below, or a no-op write
+			arg = (g_actions[i].fixedVal >= 0) ? g_actions[i].fixedVal : val;
+			// Bound it. Without this, any stale or malformed channel value --
+			// including negatives -- was formatted straight into a dispense
+			// request, and how the MCU reads an out-of-range portion count is
+			// not something to find out on a live animal's bowl.
+			if (arg < g_actions[i].minVal || arg > g_actions[i].maxVal) {
+				addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+					"MiotMCU: refusing action %i/%i with argument %i, outside the allowed %i..%i",
+					g_actions[i].siid, g_actions[i].aiid, arg,
+					g_actions[i].minVal, g_actions[i].maxVal);
+				g_applyingFromMcu++;
+				CHANNEL_Set(ch, 0, CHANNEL_SET_FLAG_SILENT);
+				g_applyingFromMcu--;
+				return;
+			}
 			snprintf(tmp, sizeof(tmp), "down action %i %i %i %i",
-				g_actions[i].siid, g_actions[i].aiid, g_actions[i].piid, val);
+				g_actions[i].siid, g_actions[i].aiid, g_actions[i].piid, arg);
 			MiotMCU_QueueDown(tmp);
 			addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU action from channel %i: %s", ch, tmp);
 			// Actions are momentary, but CHANNEL_Set ignores a write that does
 			// not change the value - so leaving the channel at N would make
 			// "dispense N portions" work exactly once. Snap back to 0 so the
 			// same request can be issued again.
-			g_bApplyingFromMcu = true;
+			g_applyingFromMcu++;
 			CHANNEL_Set(ch, 0, CHANNEL_SET_FLAG_SILENT);
-			g_bApplyingFromMcu = false;
+			g_applyingFromMcu--;
 			return;
 		}
 	}
@@ -650,7 +913,7 @@ void MiotMCU_OnChannelChanged(int ch, int val) {
 // Writing the channel invokes the action with the written value, so a HA
 // number box for "portions" dispenses that many.
 static commandResult_t MiotMCU_Cmd_LinkAction(const void* context, const char* cmd, const char* args, int cmdFlags) {
-	int siid, aiid, piid, channel, i;
+	int siid, aiid, piid, channel, i, fixedVal, minVal, maxVal;
 
 	Tokenizer_TokenizeString(args, 0);
 	if (Tokenizer_CheckArgsCountAndPrintWarning(cmd, 4)) {
@@ -660,12 +923,18 @@ static commandResult_t MiotMCU_Cmd_LinkAction(const void* context, const char* c
 	aiid = Tokenizer_GetArgInteger(1);
 	piid = Tokenizer_GetArgInteger(2);
 	channel = Tokenizer_GetArgInteger(3);
+	fixedVal = Tokenizer_GetArgIntegerDefault(4, -1);
+	minVal = Tokenizer_GetArgIntegerDefault(5, 0);
+	maxVal = Tokenizer_GetArgIntegerDefault(6, 255);
 
 	for (i = 0; i < g_actionCount; i++) {
 		if (g_actions[i].channel == channel) {
 			g_actions[i].siid = siid;
 			g_actions[i].aiid = aiid;
 			g_actions[i].piid = piid;
+			g_actions[i].fixedVal = fixedVal;
+			g_actions[i].minVal = minVal;
+			g_actions[i].maxVal = maxVal;
 			return CMD_RES_OK;
 		}
 	}
@@ -675,6 +944,9 @@ static commandResult_t MiotMCU_Cmd_LinkAction(const void* context, const char* c
 	g_actions[g_actionCount].aiid = aiid;
 	g_actions[g_actionCount].piid = piid;
 	g_actions[g_actionCount].channel = channel;
+	g_actions[g_actionCount].fixedVal = fixedVal;
+	g_actions[g_actionCount].minVal = minVal;
+	g_actions[g_actionCount].maxVal = maxVal;
 	g_actionCount++;
 	addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU,
 		"MiotMCU: action %i/%i/%i on channel %i", siid, aiid, piid, channel);
@@ -733,8 +1005,8 @@ static commandResult_t MiotMCU_Cmd_ScheduleGet(const void* context, const char* 
 	char tmp[64];
 
 	snprintf(tmp, sizeof(tmp), "down get_properties %i %i", g_schedSiid, g_schedPiid);
-	MiotMCU_QueueDown(tmp);
-	g_bSchedReadPending = true;
+	if (!MiotMCU_QueueDownEx(tmp, MIOT_TX_SCHED_READ, NULL, 0))
+		return CMD_RES_ERROR;
 	return CMD_RES_OK;
 }
 
@@ -749,6 +1021,10 @@ static commandResult_t MiotMCU_Cmd_ScheduleSet(const void* context, const char* 
 	if (!MiotMCU_EncodeSchedule(args ? args : "", hex, sizeof(hex))) {
 		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
 			"MiotMCU: cannot parse schedule '%s'; expected HH:MM,portions[,days[,enabled]] separated by ;", args);
+		// Re-publish what the device actually holds. Without this the Home
+		// Assistant text entity keeps showing the rejected text, so a typo
+		// looks like it was accepted while the device kept its old list.
+		MiotMCU_PublishSchedule();
 		return CMD_RES_BAD_ARGUMENT;
 	}
 	if ((int)strlen(hex) + 32 >= (int)sizeof(tmp)) {
@@ -756,11 +1032,11 @@ static commandResult_t MiotMCU_Cmd_ScheduleSet(const void* context, const char* 
 		return CMD_RES_BAD_ARGUMENT;
 	}
 	snprintf(tmp, sizeof(tmp), "down set_properties %i %i \"%s\"", g_schedSiid, g_schedPiid, hex);
-	MiotMCU_QueueDown(tmp);
+	// MIOT_TX_SCHED_WRITE, so the ack triggers a read-back and we publish what
+	// the device actually stored rather than what we hoped it stored.
+	if (!MiotMCU_QueueDownEx(tmp, MIOT_TX_SCHED_WRITE, NULL, 0))
+		return CMD_RES_ERROR;
 	addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU schedule write: %s", hex);
-	// Read it straight back, so what we publish is what the device actually
-	// stored rather than what we hoped it stored.
-	g_bSchedReadPending = true;
 	return CMD_RES_OK;
 }
 
@@ -791,7 +1067,10 @@ void MiotMCU_OnHassDiscovery(const char *topic) {
 	if (info == NULL)
 		return;
 
-	cJSON_ReplaceItemInObject(info->root, "name", cJSON_CreateString("Schedule"));
+	// "(UTC)" in the name is not decoration: the device fires schedules on UTC
+	// while the module runs a local timezone offset, and nothing else in the UI
+	// says so.
+	cJSON_ReplaceItemInObject(info->root, "name", cJSON_CreateString("Schedule (UTC)"));
 	snprintf(uniq, sizeof(uniq), "%s_schedule", info->unique_id);
 	cJSON_ReplaceItemInObject(info->root, "uniq_id", cJSON_CreateString(uniq));
 	snprintf(info->channel, sizeof(info->channel), "text/%s/config", uniq);
@@ -801,7 +1080,32 @@ void MiotMCU_OnHassDiscovery(const char *topic) {
 	snprintf(g_schedBuf, sizeof(g_schedBuf), "cmnd/%s/miot_scheduleSet", CFG_GetMQTTClientId());
 	cJSON_AddStringToObject(info->root, "cmd_t", g_schedBuf);
 	cJSON_AddNumberToObject(info->root, "max", MIOTMCU_SCHED_MAX_TEXT - 1);
+	// Config, not a primary control: one string replaces the entire list, so a
+	// stray keystroke wipes every feeding. Keep it out of the main card.
+	cJSON_AddStringToObject(info->root, "ent_cat", "config");
 
+	MQTT_QueuePublish(topic, info->channel, hass_build_discovery_json(info), OBK_PUBLISH_FLAG_RETAIN);
+	hass_free_device_info(info);
+
+	// The feed event, as a Home Assistant `event` entity. This is the only
+	// thing on the link that reliably fires once per feed AND says who caused
+	// it (app / the device's own schedule / the physical button). Channels
+	// cannot express it: CHANNEL_Set suppresses an unchanged value, so two
+	// identical feeds in a row publish nothing at all.
+	info = hass_init_device_info(RELAY, 0, "1", "0", 0, "Feed");
+	if (info == NULL)
+		return;
+	cJSON_ReplaceItemInObject(info->root, "name", cJSON_CreateString("Feed"));
+	snprintf(uniq, sizeof(uniq), "%s_feed", info->unique_id);
+	cJSON_ReplaceItemInObject(info->root, "uniq_id", cJSON_CreateString(uniq));
+	snprintf(info->channel, sizeof(info->channel), "event/%s/config", uniq);
+	snprintf(g_schedBuf, sizeof(g_schedBuf), "%s/feed/get", CFG_GetMQTTClientId());
+	cJSON_AddStringToObject(info->root, "stat_t", g_schedBuf);
+	{
+		cJSON *types = cJSON_CreateArray();
+		cJSON_AddItemToArray(types, cJSON_CreateString("fed"));
+		cJSON_AddItemToObject(info->root, "evt_typ", types);
+	}
 	MQTT_QueuePublish(topic, info->channel, hass_build_discovery_json(info), OBK_PUBLISH_FLAG_RETAIN);
 	hass_free_device_info(info);
 }
@@ -857,23 +1161,31 @@ void MiotMCU_Shutdown() {
 	addLogAdv(LOG_DEBUG, LOG_FEATURE_TUYAMCU, "MiotMCU_Shutdown() called");
 	g_lineLen = 0;
 	g_bLineOverflow = false;
-	g_bHasPendingDown = false;
+	g_txHead = g_txTail = g_txCount = 0;
 	g_queriedCount = 0;
 	g_propCount = 0;
 	g_actionCount = 0;
 	g_pollCounter = 0;
-	g_bApplyingFromMcu = false;
+	g_applyingFromMcu = 0;
+	// Left set across a restart, a stale schedule phase makes the next ordinary
+	// property result get swallowed by the schedule handler.
+	g_schedPhase = MIOT_TX_PLAIN;
+	g_schedText[0] = 0;
 }
 
 void MiotMCU_Init() {
 	g_lineLen = 0;
 	g_bLineOverflow = false;
-	g_bHasPendingDown = false;
+	g_txHead = g_txTail = g_txCount = 0;
 	g_queriedCount = 0;
 	g_propCount = 0;
 	g_actionCount = 0;
 	g_pollCounter = 0;
-	g_bApplyingFromMcu = false;
+	g_applyingFromMcu = 0;
+	// Left set across a restart, a stale schedule phase makes the next ordinary
+	// property result get swallowed by the schedule handler.
+	g_schedPhase = MIOT_TX_PLAIN;
+	g_schedText[0] = 0;
 
 	// MIoT is 115200 8N1, no parity, no hardware flow control.
 	// NOTE (BL602): HAL_UART_Init only opens the fd once, so this must be the

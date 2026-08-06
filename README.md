@@ -176,6 +176,29 @@ the flash image, so rebuild after changing it.
 Making `HAL_UART_Init` honour its own override arguments on BL602 would be a
 worthwhile upstream fix — the signature already promises it.
 
+## Changing a channel's type orphans its old Home Assistant entity
+
+OpenBeken never deletes the previous discovery config when a channel changes
+type, and the old topic is retained. The stale entity keeps working, because it
+still points at the same live `~/<n>/get` topic — so it looks like a duplicate
+that half-works rather than an obvious leftover.
+
+Two of these appeared here: a `text` dispense box superseded by a `select`, and a
+`ReadOnly` indicator light superseded by a `Toggle`.
+
+They can only be cleared in the broker, by publishing an empty **retained**
+payload to the old topic. Note the unique_id uses `CFG_GetDeviceName()` — the
+*friendly* name with spaces replaced by underscores — not the short name:
+
+```yaml
+# Home Assistant, Developer Tools -> Actions
+action: mqtt.publish
+data:
+  topic: homeassistant/text/MOVA_PF10_Pro_sensor_8/config
+  payload: ""
+  retain: true
+```
+
 ## Two build traps that cost a day
 
 Both produce an image that flashes and SHA256-verifies perfectly and then never runs.

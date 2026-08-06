@@ -31,8 +31,14 @@ startDriver MiotMCU
 // simply not appear in Home Assistant.
 
 // 2/1 device fault: 1 = normal, 2 = feeding, 4 = hopper empty
+// ReadOnlyEnum renders the raw code as a word in Home Assistant. SetChannelEnum
+// is mandatory here, not decorative: hass_createEnumChannelInfo dereferences the
+// enum with no NULL check, so an Enum-typed channel without one is a crash risk.
+// 0:Unknown matters too -- channels start at 0 and publish before the first poll
+// answer arrives.
 linkMiotPropertyToChannel 2 1 1
-setChannelType 1 ReadOnly
+setChannelType 1 ReadOnlyEnum
+SetChannelEnum 1 0:Unknown 1:Normal 2:Feeding "4:Hopper empty"
 setChannelLabel 1 "Status"
 
 // 3/1 battery percent. The pack is 4S1P: 0% at 3.0 V, 56% at 4.0 V, 100% at 4.5 V
@@ -85,6 +91,11 @@ miot_pollInterval 10
 // UTC before writing, or feeds land hours out.
 miot_scheduleGet
 
+// Re-read periodically. The schedule is published retained now, but this also
+// picks up a schedule changed on the device itself (the physical buttons, or a
+// leftover cloud path), which nothing else would ever tell us about.
+addRepeatingEvent 300 -1 miot_scheduleGet
+
 // Actions. Writing the channel invokes the action with the written value, and
 // the driver snaps the channel back to 0 afterwards -- CHANNEL_Set ignores a
 // write that does not change the value, so without that reset "dispense 2"
@@ -94,13 +105,19 @@ miot_scheduleGet
 // clearer than a free-text box. The 0:Idle option matters: the driver snaps
 // action channels back to 0 after firing, and without a label for 0 the select
 // would sit in an invalid state between dispenses.
-linkMiotActionToChannel 3 1 1 8
+// Args after the channel: FixedValue(-1 = use the written value), Min, Max.
+// Bounded to the range the select actually offers, so a stale or malformed
+// channel value can never be formatted into a dispense request.
+linkMiotActionToChannel 3 1 1 8 -1 1 6
 setChannelType 8 Enum
 SetChannelEnum 8 0:Idle "1:1 portion" "2:2 portions" "3:3 portions" "4:4 portions" "5:5 portions" "6:6 portions"
 setChannelLabel 8 "Dispense"
 
-// Tare the scale: set channel 9 to 1.
-linkMiotActionToChannel 6 1 1 9
+// Tare the scale. The documented call is `down action 6 1 1 0` -- a FIXED 0
+// argument -- so pass FixedValue 0. Without it a toggle wrote 1 and sent
+// `6 1 1 1`, and writing 0 was swallowed by the momentary-reset guard, so tare
+// could never actually be sent.
+linkMiotActionToChannel 6 1 1 9 0 0 0
 setChannelType 9 Toggle
 setChannelLabel 9 "Tare Scale"
 
