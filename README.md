@@ -4,8 +4,10 @@ An OpenBeken driver implementing the **module (Wi-Fi) half of the Xiaomi MIoT se
 protocol**, so a device's own MCU can be driven locally instead of through the
 vendor's cloud.
 
-> **Status: skeleton.** The line framer and poll loop are written; property mapping
-> to OpenBeken channels is not. See [What's left](#whats-left).
+> **Status: working on hardware.** Properties map to channels, actions fire, the
+> feeding schedule is readable and writable, and feed events reach Home Assistant
+> with their trigger source. Developed against a MOVA PF10 Pro; see
+> [What's left](#whats-left).
 
 There is **no MIoT driver in OpenBeken upstream** — only `drv_tuyaMCU` and
 `drv_girierMCU`. This is intended for upstreaming, and applies to any device in the
