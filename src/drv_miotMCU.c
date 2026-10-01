@@ -156,6 +156,19 @@ static int g_queriedCount = 0;
 static int g_pollIntervalSec = 10;
 static int g_pollCounter = 0;
 
+// Seconds remaining during which action channels are refused.
+//
+// Why: an MQTT command published *retained* is redelivered by the broker every
+// time we (re)subscribe -- after every boot, broker restart (HA restarts it) or
+// network outage. A retained "dispense" therefore dropped food on each of
+// those. OpenBeken does not expose the retain flag to subscribers, so the
+// driver cannot tell a replay from a fresh tap; the only reliable defence is to
+// ignore actions in the window where replays arrive. Observed in the field:
+// food dropped after HA reboots and network maintenance.
+#define MIOTMCU_ACTION_HOLDOFF_SEC	20
+static int g_actionHoldoff = MIOTMCU_ACTION_HOLDOFF_SEC;
+static int g_mqttWasConnected = 0;
+
 // Answer for the `net` housekeeping query. The MCU may refuse to run its
 // schedules if it believes the module is offline, so this must report a
 // connected state once WiFi is up.
@@ -828,6 +841,16 @@ void MiotMCU_RunFrame() {
 }
 
 void MiotMCU_RunEverySecond() {
+	{
+		int up = Main_HasMQTTConnected() ? 1 : 0;
+		if (up && !g_mqttWasConnected) {
+			// fresh (re)connect: retained /set messages are about to replay
+			g_actionHoldoff = MIOTMCU_ACTION_HOLDOFF_SEC;
+		}
+		g_mqttWasConnected = up;
+		if (g_actionHoldoff > 0)
+			g_actionHoldoff--;
+	}
 	addLogAdv(LOG_EXTRADEBUG, LOG_FEATURE_TUYAMCU,
 		"MiotMCU rx=%i tx=%i queued=%i", g_stat_linesReceived, g_stat_linesSent, g_txCount);
 
@@ -865,6 +888,15 @@ void MiotMCU_OnChannelChanged(int ch, int val) {
 
 			if (val == 0)
 				return;			// our own reset below, or a no-op write
+			if (g_actionHoldoff > 0) {
+				addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+					"MiotMCU: refusing action on channel %i (value %i) %is after boot/MQTT reconnect -- most likely a retained MQTT command being replayed",
+					ch, val, MIOTMCU_ACTION_HOLDOFF_SEC - g_actionHoldoff);
+				g_applyingFromMcu++;
+				CHANNEL_Set(ch, 0, CHANNEL_SET_FLAG_SILENT);
+				g_applyingFromMcu--;
+				return;
+			}
 			arg = (g_actions[i].fixedVal >= 0) ? g_actions[i].fixedVal : val;
 			// Bound it. Without this, any stale or malformed channel value --
 			// including negatives -- was formatted straight into a dispense
@@ -1174,6 +1206,8 @@ void MiotMCU_Shutdown() {
 }
 
 void MiotMCU_Init() {
+	g_actionHoldoff = MIOTMCU_ACTION_HOLDOFF_SEC;
+	g_mqttWasConnected = 0;
 	g_lineLen = 0;
 	g_bLineOverflow = false;
 	g_txHead = g_txTail = g_txCount = 0;
