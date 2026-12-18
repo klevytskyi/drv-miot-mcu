@@ -383,7 +383,9 @@ static bool MiotMCU_EncodeSchedule(const char *text, char *out, int outSize) {
 	int hh, mm, portions, days, enabled;
 	const char *p = text;
 	int pos = 0;
-	int records = 0;
+	int records = 0, i;
+	short minuteOf[MIOTMCU_SCHED_MAX_RECORDS];
+	byte daysOf[MIOTMCU_SCHED_MAX_RECORDS];
 
 	out[0] = 0;
 	while (*p) {
@@ -419,14 +421,23 @@ static bool MiotMCU_EncodeSchedule(const char *text, char *out, int outSize) {
 			return false;
 		if (portions < 1 || portions > MIOTMCU_SCHED_MAX_PORTIONS)
 			return false;		// 0 portions is not a schedule, it is a mistake
-		if (days < 0 || days > 255)
-			return false;
+		if (days < 0 || days > 255 || !(days & 127))
+			return false;		// bit 7 is ignored, so 0 and 128 never fire
 		if (enabled != 0 && enabled != 1)
 			return false;
 		if (pos + 10 >= outSize)
 			return false;
-		if (++records > MIOTMCU_SCHED_MAX_RECORDS)
+		if (records >= MIOTMCU_SCHED_MAX_RECORDS)
 			return false;
+		// Two records in the same minute of the same day: the MCU fires only
+		// the first, so the second meal would silently never happen.
+		for (i = 0; i < records; i++) {
+			if (minuteOf[i] == hh * 60 + mm && (daysOf[i] & days & 127))
+				return false;
+		}
+		minuteOf[records] = hh * 60 + mm;
+		daysOf[records] = days;
+		records++;
 
 		pos += snprintf(out + pos, outSize - pos, "%02X%02X%02X%02X%02X",
 			days, hh, mm, portions, enabled);
@@ -1081,6 +1092,24 @@ static commandResult_t MiotMCU_Cmd_LinkAction(const void* context, const char* c
 	minVal = Tokenizer_GetArgIntegerDefault(5, 0);
 	maxVal = Tokenizer_GetArgIntegerDefault(6, 255);
 
+	// siid 6 aiid 2 resets settings and erases every schedule.
+	if (siid == 6 && aiid == 2) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "MiotMCU: refusing to map 6/2, it erases all schedules");
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	// siid 3 actions release food and the MCU has no upper limit of its own.
+	if (siid == 3) {
+		if (fixedVal > MIOTMCU_SCHED_MAX_PORTIONS) {
+			addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "MiotMCU: refusing to map more than %i portions",
+				MIOTMCU_SCHED_MAX_PORTIONS);
+			return CMD_RES_BAD_ARGUMENT;
+		}
+		if (minVal < 1)
+			minVal = 1;
+		if (maxVal > MIOTMCU_SCHED_MAX_PORTIONS)
+			maxVal = MIOTMCU_SCHED_MAX_PORTIONS;
+	}
+
 	for (i = 0; i < g_actionCount; i++) {
 		if (g_actions[i].channel == channel) {
 			g_actions[i].siid = siid;
@@ -1170,8 +1199,9 @@ static commandResult_t MiotMCU_Cmd_ScheduleGet(const void* context, const char* 
 // refused: an empty calendar or a template error upstream must not stop the pet
 // being fed. To really clear it: miot_scheduleSet clear
 static commandResult_t MiotMCU_Cmd_ScheduleSet(const void* context, const char* cmd, const char* args, int cmdFlags) {
-	static char hex[MIOTMCU_SCHED_MAX_TEXT];
-	char tmp[MIOTMCU_LINE_SIZE];
+	// Not static: HTTP and MQTT can both be in here at once.
+	char hex[MIOTMCU_SCHED_MAX_RECORDS * 10 + 1];
+	char tmp[sizeof(hex) + 48];
 	bool clear;
 
 	if (!args)
@@ -1434,7 +1464,7 @@ void MiotMCU_Init() {
 	//cmddetail:"examples":"miot_pollInterval 10"}
 	CMD_RegisterCommand("miot_pollInterval", MiotMCU_Cmd_PollInterval, NULL);
 	//cmddetail:{"name":"linkMiotActionToChannel","args":"[SIID] [AIID] [PIID] [Channel] [FixedValue] [Min] [Max]",
-	//cmddetail:"descr":"Invokes a MIoT action when the given channel is written, passing the written value. Use for dispense and tare. FixedValue -1 passes the written value; always set Min and Max for dispensing, as the default Max is 255.",
+	//cmddetail:"descr":"Invokes a MIoT action when the given channel is written, passing the written value. Use for dispense and tare. FixedValue -1 passes the written value; set Min and Max too. Food actions are capped at 10 portions, and 6/2 (erase all schedules) is refused.",
 	//cmddetail:"fn":"MiotMCU_Cmd_LinkAction","file":"driver/drv_miotMCU.c","requires":"",
 	//cmddetail:"examples":"linkMiotActionToChannel 3 1 1 8 -1 1 6"}
 	CMD_RegisterCommand("linkMiotActionToChannel", MiotMCU_Cmd_LinkAction, NULL);

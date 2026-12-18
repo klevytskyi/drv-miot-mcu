@@ -9,6 +9,11 @@ F=$(find "${1:?usage: $0 /path/to/OpenBK7231T_App}/src" -name hal_uart_bl602.c |
 python3 - "$F" <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
+i = s.find('static void console_cb_read(')
+if i < 0:
+    sys.exit('console_cb_read not found, not patched')
+j = s.index('\n}', i)
+head, s, tail = s[:i], s[i:j], s[j:]
 if 'char buffer[64 + 1];' in s:
     print('already patched'); sys.exit(0)
 for a, b in (('char buffer[64];', 'char buffer[64 + 1];'),
@@ -16,5 +21,5 @@ for a, b in (('char buffer[64];', 'char buffer[64 + 1];'),
     if s.count(a) != 1:
         sys.exit('unexpected source, not patched: ' + a)
     s = s.replace(a, b)
-open(p, 'w').write(s); print('patched', p)
+open(p, 'w').write(head + s + tail); print('patched', p)
 PY

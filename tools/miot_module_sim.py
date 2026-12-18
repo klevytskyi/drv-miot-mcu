@@ -270,7 +270,7 @@ def main():
     ap.add_argument("--dispense", type=int, metavar="PORTIONS",
                     help="dispense N portions (needs --i-mean-it)")
     ap.add_argument("--i-mean-it", action="store_true",
-                    help="confirm an action that releases real food")
+                    help="confirm releasing food or replacing schedules")
     ap.add_argument("--enumerate", action="store_true",
                     help="map the whole siid/piid space")
     ap.add_argument("--max-siid", type=int, default=10)
@@ -281,13 +281,23 @@ def main():
     # 3/1 and 3/2 both release food; the MCU itself has no upper limit.
     portions = args.dispense
     if args.action and args.action[:2] in ([3, 1], [3, 2]):
-        portions = args.action[3] if len(args.action) > 3 else 1
+        if len(args.action) != 4:
+            sys.exit("food actions need exactly: siid aiid piid portions")
+        portions = args.action[3]
     if portions is not None:
         if not args.i_mean_it:
             sys.exit("this releases real food into the bowl. "
                      "Add --i-mean-it if that is what you want.")
         if not 1 <= portions <= 10:
             sys.exit("portions must be 1-10")
+    if args.action and args.action[:2] == [6, 2] and not args.i_mean_it:
+        sys.exit("6/2 resets the feeder and can erase every schedule. Add --i-mean-it.")
+    if args.set and args.set[:2] == ["3", "6"]:
+        if not args.i_mean_it:
+            sys.exit("3/6 replaces every schedule. Add --i-mean-it.")
+        raw = args.set[2].strip('"')
+        if len(raw) % 10 or len(raw) > 300 or any(c not in "0123456789ABCDEF" for c in raw):
+            sys.exit("3/6 takes 0-30 records of 10 uppercase hex digits")
 
     m = MiotModule(args.port, args.baud, verbose=not args.quiet)
     print(f"impersonating the module on {args.port} @ {args.baud}", flush=True)

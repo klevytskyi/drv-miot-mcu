@@ -87,7 +87,8 @@ Opening the feeder, backing up the module and the first flash are covered in
 
 > **Tested on:** OpenBeken commit `c9d9cd89`. The version running on both feeders is
 > the one before the 30-record limit, the `0 0` time reply and `miot_allowRaw` were
-> added. Those three changes compile but have not run on hardware yet.
+> added. Those changes, and the mapping and schedule checks
+> added with them, compile but have not run on hardware yet.
 
 On the device:
 
@@ -109,6 +110,9 @@ This hardware drops food in front of an animal, so doubtful commands are refused
 - A queued action is dropped after 5 s, and a second one is refused while one waits.
 - `miot_send` and `miot_action` bypass these limits, so they are off until
   `miot_allowRaw 1`, reset on restart, and never work over MQTT.
+- Mapped food actions are capped at 10 portions, and the action that erases all
+  schedules cannot be mapped.
+- Schedules that would never fire, or that overlap in the same minute, are refused.
 - `down update_fw`, which puts the MCU into its bootloader, is never sent.
 - Schedules hold at most 30 records of 1-10 portions. A 31st would corrupt the MCU's
   schedule count. An empty or invalid list is refused;
@@ -291,6 +295,7 @@ that fails silently.
 
 - Set the MCU clock promptly after a restart.
 - Expose the individual fault bits.
+- Compare a schedule read-back with what was requested. Today it is only published.
 - Contribute the general parts upstream.
 
 ## Reference device
