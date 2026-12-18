@@ -1,3 +1,5 @@
+[![Stand With Ukraine](https://raw.githubusercontent.com/vshymanskyy/StandWithUkraine/main/banner-direct-single.svg)](https://stand-with-ukraine.pp.ua)
+
 # drv_miotMCU — Xiaomi MIoT serial protocol for OpenBeken
 
 An OpenBeken driver implementing the **module (Wi-Fi) half of the Xiaomi MIoT serial
