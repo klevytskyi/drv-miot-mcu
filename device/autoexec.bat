@@ -11,6 +11,9 @@
 
 clearIO
 SetFlag 26 1
+// Re-send Home Assistant discovery on every MQTT connect. Without it a firmware
+// update that fixes discovery changes nothing until someone triggers it by hand.
+SetFlag 27 1
 
 // NTP must run BEFORE the MIoT driver is useful for timekeeping. The MCU asks
 // "time posix" and we answer from NTP; without it we reply 0 and the MCU keeps

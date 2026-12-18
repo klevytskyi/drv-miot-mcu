@@ -66,6 +66,7 @@ docs/      build notes
 
 ```bash
 ./patches/install.sh /path/to/OpenBK7231T_App
+./patches/bl602-uart-read64.sh /path/to/OpenBK7231T_App
 ./docker/build.sh --src /path/to/OpenBK7231T_App
 ```
 
@@ -76,6 +77,20 @@ SetFlag 26 1        # use /dev/ttyS1, else the driver fights the log console
 reboot
 startDriver MiotMCU
 ```
+
+`bl602-uart-read64.sh` fixes an OpenBeken bug: its BL602 UART callback throws away
+any read of exactly 64 bytes, which a long schedule reply can produce.
+
+### Safety rules in the driver
+
+This hardware drops food in front of an animal, so doubtful commands are refused:
+
+- Dispense and tare are ignored for 20 s after boot and after every MQTT reconnect,
+  when retained messages replay. MQTT schedule writes are refused in that window too.
+- A queued action is dropped after 5 s, and a second one is refused while one waits.
+- `miot_send` and `miot_action` work from the console and HTTP only, never over MQTT.
+- Schedule records carry 1-10 portions. An empty or invalid list is refused;
+  `miot_scheduleSet clear` is the only way to erase it.
 
 ### Updating firmware over the network (BL602)
 

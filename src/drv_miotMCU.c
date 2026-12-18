@@ -77,6 +77,7 @@ typedef enum miotTxKind_e {
 	MIOT_TX_POLL,			// expect a result matching `queried`
 	MIOT_TX_SCHED_WRITE,	// expect a bare result ack, then read back
 	MIOT_TX_SCHED_READ,		// expect a result carrying the quoted schedule
+	MIOT_TX_ACTION,			// moves the motor: expires, never queued twice
 } miotTxKind_t;
 
 typedef struct miotTx_s {
@@ -84,7 +85,26 @@ typedef struct miotTx_s {
 	miotTxKind_t kind;
 	int queried[MIOTMCU_MAX_PROPS][2];
 	int queriedCount;
+	int queuedAt;			// g_secondsElapsed when queued
 } miotTx_t;
+
+// The MCU polls ~5 times a second, so an action still queued after this long
+// means the link was stalled. Dispensing it late -- after the operator gave up
+// and fed by hand or retried -- is an unwanted feeding. Drop it instead.
+#define MIOTMCU_ACTION_EXPIRY_SEC	5
+
+// The queue has producers in different tasks: the 1 s tick (polling), the quick
+// tick (MQTT, repeating events, MCU replies) and the HTTP server. Unlocked, two
+// producers could claim one slot yet count two, re-sending whatever stale entry
+// sat in the next slot -- possibly an old dispense.
+static SemaphoreHandle_t g_txMutex = 0;
+
+static bool MiotMCU_TxLock(void) {
+	return g_txMutex != 0 && xSemaphoreTake(g_txMutex, 100) == pdTRUE;
+}
+static void MiotMCU_TxUnlock(void) {
+	xSemaphoreGive(g_txMutex);
+}
 
 static miotTx_t g_tx[MIOTMCU_TX_DEPTH];
 static int g_txHead = 0, g_txTail = 0, g_txCount = 0;
@@ -168,6 +188,22 @@ static int g_pollCounter = 0;
 #define MIOTMCU_ACTION_HOLDOFF_SEC	20
 static int g_actionHoldoff = MIOTMCU_ACTION_HOLDOFF_SEC;
 static int g_mqttWasConnected = 0;
+static int g_lastConnEvents = -1;
+
+// Re-arm the holdoff on any MQTT (re)connect ATTEMPT. Called from the action
+// path itself, not only from the 1 s tick: OpenBeken flips its "connected" flag
+// in the main loop, but retained messages arrive via the network callback as
+// soon as the subscription completes -- which can be before the next tick, so
+// an edge check alone let a replay through after an outage longer than the
+// holdoff. MQTT_GetConnectEvents() increments when the connect is attempted,
+// i.e. strictly before the broker can redeliver anything.
+static void MiotMCU_CheckReconnect(void) {
+	int ev = MQTT_GetConnectEvents();
+	if (ev != g_lastConnEvents) {
+		g_lastConnEvents = ev;
+		g_actionHoldoff = MIOTMCU_ACTION_HOLDOFF_SEC;
+	}
+}
 
 // Answer for the `net` housekeeping query. The MCU may refuse to run its
 // schedules if it believes the module is offline, so this must report a
@@ -214,6 +250,19 @@ static char g_model[32] = "mova.feeder.q2401";
 // ("07:00,255,255,1;"), so size for that rather than the 256 that silently
 // truncated at 18 records.
 #define MIOTMCU_SCHED_MAX_TEXT	768
+
+// Length limit announced to Home Assistant. Two separate ceilings apply:
+//  - HA rejects a text entity whose `max` exceeds 255, the WHOLE entity, with
+//    only a log line. Announcing 767 meant the entity silently never existed.
+//  - lwIP's MQTT receive buffer is 256 bytes INCLUDING the topic. A longer
+//    publish arrives in pieces, and OpenBeken runs each piece as its own
+//    command -- so a long schedule would be replaced by just its last records.
+// 180 clears both and still holds 12 records.
+#define MIOTMCU_HASS_TEXT_MAX	180
+
+// Largest portion count a schedule record may carry when WRITING. The dispense
+// select stops at 6; this leaves headroom while refusing typos like "20".
+#define MIOTMCU_SCHED_MAX_PORTIONS	10
 
 // Which event carries "a feed completed". 5/1 on this feeder.
 static int g_feedSiid = 5;
@@ -359,7 +408,7 @@ static bool MiotMCU_EncodeSchedule(const char *text, char *out, int outSize) {
 
 		if (hh < 0 || hh > 23 || mm < 0 || mm > 59)
 			return false;
-		if (portions < 1 || portions > 255)
+		if (portions < 1 || portions > MIOTMCU_SCHED_MAX_PORTIONS)
 			return false;		// 0 portions is not a schedule, it is a mistake
 		if (days < 0 || days > 255)
 			return false;
@@ -379,6 +428,12 @@ static void MiotMCU_PublishSchedule() {
 	// Retained: otherwise Home Assistant shows an empty schedule after any HA
 	// restart until someone happens to re-read it from the device.
 	MQTT_PublishMain_StringString("schedule", g_schedText, OBK_PUBLISH_FLAG_RETAIN);
+	// HA drops a text state longer than the entity's max, leaving the entity
+	// showing a stale value. Say so here, where someone will look.
+	if ((int)strlen(g_schedText) > MIOTMCU_HASS_TEXT_MAX)
+		addLogAdv(LOG_WARN, LOG_FEATURE_TUYAMCU,
+			"MiotMCU: schedule is %i chars; Home Assistant's text entity shows at most %i",
+			(int)strlen(g_schedText), MIOTMCU_HASS_TEXT_MAX);
 }
 
 //
@@ -537,7 +592,22 @@ static bool MiotMCU_QueueDownEx(const char *s, miotTxKind_t kind,
 			(int)strlen(s), MIOTMCU_LINE_SIZE - 1);
 		return false;
 	}
+	if (!MiotMCU_TxLock()) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "MiotMCU: queue busy, dropping: %s", s);
+		return false;
+	}
+	if (kind == MIOT_TX_ACTION) {
+		for (i = 0; i < g_txCount; i++) {
+			if (g_tx[(g_txHead + i) % MIOTMCU_TX_DEPTH].kind == MIOT_TX_ACTION) {
+				MiotMCU_TxUnlock();
+				addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+					"MiotMCU: an action is already waiting, refusing: %s", s);
+				return false;
+			}
+		}
+	}
 	if (g_txCount >= MIOTMCU_TX_DEPTH) {
+		MiotMCU_TxUnlock();
 		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
 			"MiotMCU: outbound queue full (%i), dropping: %s", MIOTMCU_TX_DEPTH, s);
 		return false;
@@ -545,6 +615,7 @@ static bool MiotMCU_QueueDownEx(const char *s, miotTxKind_t kind,
 	e = &g_tx[g_txTail];
 	snprintf(e->line, sizeof(e->line), "%s", s);
 	e->kind = kind;
+	e->queuedAt = g_secondsElapsed;
 	e->queriedCount = 0;
 	if (queried && queriedCount > 0) {
 		if (queriedCount > MIOTMCU_MAX_PROPS)
@@ -557,11 +628,40 @@ static bool MiotMCU_QueueDownEx(const char *s, miotTxKind_t kind,
 	}
 	g_txTail = (g_txTail + 1) % MIOTMCU_TX_DEPTH;
 	g_txCount++;
+	MiotMCU_TxUnlock();
 	return true;
 }
 
 bool MiotMCU_QueueDown(const char *s) {
-	return MiotMCU_QueueDownEx(s, MIOT_TX_PLAIN, NULL, 0);
+	return MiotMCU_QueueDownEx(s,
+		strncmp(s, "down action", 11) ? MIOT_TX_PLAIN : MIOT_TX_ACTION, NULL, 0);
+}
+
+// Takes the next entry that is still valid to send, discarding expired actions.
+static bool MiotMCU_Dequeue(miotTx_t *out) {
+	bool got = false;
+	int expired = 0;
+
+	if (!MiotMCU_TxLock())
+		return false;			// answer "down none"; the MCU polls again shortly
+	while (g_txCount > 0 && !got) {
+		miotTx_t *e = &g_tx[g_txHead];
+		if (e->kind == MIOT_TX_ACTION
+				&& g_secondsElapsed - e->queuedAt > MIOTMCU_ACTION_EXPIRY_SEC) {
+			expired++;
+		}
+		else {
+			*out = *e;
+			got = true;
+		}
+		g_txHead = (g_txHead + 1) % MIOTMCU_TX_DEPTH;
+		g_txCount--;
+	}
+	MiotMCU_TxUnlock();
+	if (expired)
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+			"MiotMCU: dropped %i action(s) older than %is", expired, MIOTMCU_ACTION_EXPIRY_SEC);
+	return got;
 }
 
 //
@@ -584,8 +684,11 @@ static void MiotMCU_ProcessLine(const char *line) {
 	// that dispenses food into a real animal's bowl, an unrecognised line must
 	// fail closed and hold the queue, never fire it.
 	if (!strcmp(line, "get_down")) {
-		if (g_txCount > 0) {
-			miotTx_t *e = &g_tx[g_txHead];
+		// static: 600+ bytes is too much for the quick tick's 2 KB stack, and
+		// ProcessLine runs in that one task only.
+		static miotTx_t next;
+		if (MiotMCU_Dequeue(&next)) {
+			miotTx_t *e = &next;
 			int i;
 
 			// Bind the transaction state to what we are ACTUALLY sending, now.
@@ -600,8 +703,6 @@ static void MiotMCU_ProcessLine(const char *line) {
 				g_schedPhase = e->kind;
 
 			MiotMCU_SendLine(e->line);
-			g_txHead = (g_txHead + 1) % MIOTMCU_TX_DEPTH;
-			g_txCount--;
 		}
 		else {
 			MiotMCU_SendLine("down none");
@@ -638,16 +739,25 @@ static void MiotMCU_ProcessLine(const char *line) {
 				return;
 			}
 			g_schedPhase = MIOT_TX_PLAIN;
+			if (code != 0) {
+				addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+					"MiotMCU: schedule read failed, code %i", code);
+				return;
+			}
 			q1 = strchr(line, '"');
 			q2 = q1 ? strrchr(line, '"') : NULL;
 			if (q1 && q2 && q2 > q1) {
 				static char hex[MIOTMCU_SCHED_MAX_TEXT];
+				// Decode aside, commit only if whole: a partial decode left in
+				// g_schedText could later be published as the device's state.
+				static char text[MIOTMCU_SCHED_MAX_TEXT];
 				int n = (int)(q2 - q1 - 1);
 				if (n >= (int)sizeof(hex))
 					n = (int)sizeof(hex) - 1;
 				memcpy(hex, q1 + 1, n);
 				hex[n] = 0;
-				if (MiotMCU_DecodeSchedule(hex, g_schedText, sizeof(g_schedText))) {
+				if (MiotMCU_DecodeSchedule(hex, text, sizeof(text))) {
+					strcpy(g_schedText, text);
 					addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "MiotMCU schedule: %s", g_schedText);
 					MiotMCU_PublishSchedule();
 				}
@@ -848,6 +958,7 @@ void MiotMCU_RunEverySecond() {
 			g_actionHoldoff = MIOTMCU_ACTION_HOLDOFF_SEC;
 		}
 		g_mqttWasConnected = up;
+		MiotMCU_CheckReconnect();
 		if (g_actionHoldoff > 0)
 			g_actionHoldoff--;
 	}
@@ -888,6 +999,7 @@ void MiotMCU_OnChannelChanged(int ch, int val) {
 
 			if (val == 0)
 				return;			// our own reset below, or a no-op write
+			MiotMCU_CheckReconnect();
 			if (g_actionHoldoff > 0) {
 				addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
 					"MiotMCU: refusing action on channel %i (value %i) %is after boot/MQTT reconnect -- most likely a retained MQTT command being replayed",
@@ -1044,15 +1156,32 @@ static commandResult_t MiotMCU_Cmd_ScheduleGet(const void* context, const char* 
 
 // miot_scheduleSet HH:MM,portions,days,enabled;...
 // Times are UTC -- the device fires schedules on UTC regardless of the module's
-// configured timezone. Writing replaces the entire list; an empty argument
-// clears it.
+// configured timezone. Writing replaces the entire list. An EMPTY list is
+// refused: an empty calendar or a template error upstream must not stop the pet
+// being fed. To really clear it: miot_scheduleSet clear
 static commandResult_t MiotMCU_Cmd_ScheduleSet(const void* context, const char* cmd, const char* args, int cmdFlags) {
 	static char hex[MIOTMCU_SCHED_MAX_TEXT];
 	char tmp[MIOTMCU_LINE_SIZE];
+	bool clear;
 
-	if (!MiotMCU_EncodeSchedule(args ? args : "", hex, sizeof(hex))) {
+	if (!args)
+		args = "";
+	// A retained schedule command is replayed on reconnect like any other and
+	// would restore an obsolete list.
+	if (cmdFlags & COMMAND_FLAG_SOURCE_MQTT) {
+		MiotMCU_CheckReconnect();
+		if (g_actionHoldoff > 0) {
+			addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+				"MiotMCU: refusing schedule write right after boot/MQTT reconnect");
+			MiotMCU_PublishSchedule();
+			return CMD_RES_ERROR;
+		}
+	}
+	clear = !strcmp(args, "clear");
+	if (!MiotMCU_EncodeSchedule(clear ? "" : args, hex, sizeof(hex))
+			|| (!hex[0] && !clear)) {
 		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
-			"MiotMCU: cannot parse schedule '%s'; expected HH:MM,portions[,days[,enabled]] separated by ;", args);
+			"MiotMCU: refusing empty or invalid schedule '%s'; expected HH:MM,portions[,days[,enabled]] separated by ;", args);
 		// Re-publish what the device actually holds. Without this the Home
 		// Assistant text entity keeps showing the rejected text, so a typo
 		// looks like it was accepted while the device kept its old list.
@@ -1111,7 +1240,7 @@ void MiotMCU_OnHassDiscovery(const char *topic) {
 	cJSON_AddStringToObject(info->root, "stat_t", g_schedBuf);
 	snprintf(g_schedBuf, sizeof(g_schedBuf), "cmnd/%s/miot_scheduleSet", CFG_GetMQTTClientId());
 	cJSON_AddStringToObject(info->root, "cmd_t", g_schedBuf);
-	cJSON_AddNumberToObject(info->root, "max", MIOTMCU_SCHED_MAX_TEXT - 1);
+	cJSON_AddNumberToObject(info->root, "max", MIOTMCU_HASS_TEXT_MAX);
 	// Config, not a primary control: one string replaces the entire list, so a
 	// stray keystroke wipes every feeding. Keep it out of the main card.
 	cJSON_AddStringToObject(info->root, "ent_cat", "config");
@@ -1156,6 +1285,12 @@ static commandResult_t MiotMCU_Cmd_PollInterval(const void* context, const char*
 // miot_send down action 3 1 1 2
 // Queues a whole raw line verbatim. Main tool while reverse engineering.
 static commandResult_t MiotMCU_Cmd_Send(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	// Not over MQTT: these bypass the channel limits and the replay holdoff, so
+	// one retained message would dispense on every reconnect. Console/HTTP only.
+	if (cmdFlags & COMMAND_FLAG_SOURCE_MQTT) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "%s is not accepted over MQTT", cmd);
+		return CMD_RES_ERROR;
+	}
 	if (!(*args)) {
 		addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "miot_send: requires 1 argument (the whole down line)");
 		return CMD_RES_NOT_ENOUGH_ARGUMENTS;
@@ -1171,6 +1306,12 @@ static commandResult_t MiotMCU_Cmd_Action(const void* context, const char* cmd, 
 	char tmp[MIOTMCU_LINE_SIZE];
 	int siid, aiid, piid, value;
 
+	// Not over MQTT: these bypass the channel limits and the replay holdoff, so
+	// one retained message would dispense on every reconnect. Console/HTTP only.
+	if (cmdFlags & COMMAND_FLAG_SOURCE_MQTT) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "%s is not accepted over MQTT", cmd);
+		return CMD_RES_ERROR;
+	}
 	Tokenizer_TokenizeString(args, 0);
 	// following check must be done after 'Tokenizer_TokenizeString',
 	// so we know arguments count in Tokenizer. 'cmd' argument is
@@ -1206,8 +1347,11 @@ void MiotMCU_Shutdown() {
 }
 
 void MiotMCU_Init() {
+	if (g_txMutex == 0)
+		g_txMutex = xSemaphoreCreateMutex();
 	g_actionHoldoff = MIOTMCU_ACTION_HOLDOFF_SEC;
 	g_mqttWasConnected = 0;
+	g_lastConnEvents = -1;
 	g_lineLen = 0;
 	g_bLineOverflow = false;
 	g_txHead = g_txTail = g_txCount = 0;
