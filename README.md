@@ -9,9 +9,11 @@ vendor's cloud.
 > with their trigger source. Developed against a MOVA PF10 Pro; see
 > [What's left](#whats-left).
 
-There is **no MIoT driver in OpenBeken upstream** — only `drv_tuyaMCU` and
-`drv_girierMCU`. This is intended for upstreaming, and applies to any device in the
-Xiaomi/Dreame ecosystem using this protocol, not just the one it was developed on.
+**Upstream status (December 2026):** OpenBeken has no merged MIoT driver. A general one
+is proposed in
+[OpenBK7231T_App#2352](https://github.com/openshwprojects/OpenBK7231T_App/pull/2352),
+aimed at a Xiaomi fan. It does not cover actions, string properties or mapped events,
+which this driver does. The aim is to contribute those rather than keep two drivers.
 
 ## The protocol
 
@@ -267,26 +269,17 @@ that fails silently.
 
 ## What's left
 
-- Parse `result` / `properties_changed` / `event_occured` and map them to channels.
-  Every channel needs an explicit `CHANNEL_SetType` — `ChType_Default` is silently
-  never published *and* never discovered.
-- Answer housekeeping properly. `net` in particular must report a connected state, or
-  the MCU may refuse to run its schedules.
-- A configurable siid/piid → channel mapping, in the style of
-  `linkGirierMCUOutputToChannel`.
-- Home Assistant discovery. Plain typed channels are picked up automatically; only a
-  `button` to trigger an action needs `onHassDiscovery`.
-
-Note `drv_girierMCU.c` is the right *shape* to copy but has real defects — leaks, an
-uninitialised variable, a `memcpy` that overwrites a length byte. Take its structure,
-not its content.
+- Set the MCU clock promptly after a restart.
+- Block raw commands that erase schedules or enter the MCU bootloader.
+- Expose the individual fault bits.
+- Contribute the general parts upstream.
 
 ## Reference device
 
 Developed against a **MOVA PF10 Pro** pet feeder (internally Dreame AFF155,
 `mova.feeder.q2401`) with an X-C13SG module (TG7100C, a BL602 clone). The full
-reverse-engineering record — teardown, protocol captures, device map — lives in a
-separate repository so this one stays vendor-neutral.
+reverse-engineering record — teardown, protocol captures, device map — lives in
+[`mova-pf10-pro`](https://github.com/klevytskyi/mova-pf10-pro).
 
 ## License
 
