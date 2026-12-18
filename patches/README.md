@@ -44,8 +44,8 @@ style — match them.
 	NULL,                                    // appendInformationToHTTPIndexPage
 	MiotMCU_RunFrame,                        // runQuickTick
 	MiotMCU_Shutdown,                        // stopFunction
-	NULL,                                    // onChannelChanged
-	NULL,                                    // onHassDiscovery
+	MiotMCU_OnChannelChanged,                // onChannelChanged
+	MiotMCU_OnHassDiscovery,                 // onHassDiscovery
 	false,                                   // loaded
 	},
 #endif
@@ -73,6 +73,7 @@ uartFakeHex 67 65 74 5F 64 6F 77 6E 0D      # "get_down\r"
 Expect `down none` on the wire. Then:
 
 ```
+miot_allowRaw 1
 miot_action 3 1 1 1
 uartFakeHex 67 65 74 5F 64 6F 77 6E 0D
 ```

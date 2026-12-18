@@ -7,7 +7,8 @@
 // an unacked properties_changed is retransmitted in a hot loop
 // (354 retransmissions in 6 seconds observed on real hardware).
 //
-// Dreame renames Xiaomi's MIIO_ prefix to DMIO_, so both spellings are accepted.
+// Dreame renames Xiaomi's MIIO_ prefix to DMIO_. This driver sends neither: it
+// reports its state only when the MCU asks with `net`.
 //
 
 #include "../obk_config.h"
@@ -124,8 +125,7 @@ typedef struct miotProp_s {
 	int piid;
 	int channel;
 	// Raw MIoT value is divided by this before it reaches the channel, for
-	// properties the device reports in tenths (portion size lives at both
-	// 3/5 in grams and 3/4 in 0.1 g). 1 means no scaling.
+	// properties the device reports in tenths. 1 means no scaling.
 	int divider;
 	// Writing this channel sends "down set_properties". Off by default: a
 	// read-only property that silently accepts writes is worse than one that
@@ -264,6 +264,14 @@ static char g_model[32] = "mova.feeder.q2401";
 // select stops at 6; this leaves headroom while refusing typos like "20".
 #define MIOTMCU_SCHED_MAX_PORTIONS	10
 
+// The MCU stores 30 records and does not check the bound. A 31st overwrites its
+// own schedule count, so refuse it here. The MCU would still answer "0" (ok).
+#define MIOTMCU_SCHED_MAX_RECORDS	30
+
+// miot_send and miot_action skip every limit in this driver, so they stay off
+// until `miot_allowRaw 1` is typed. Never persisted.
+static int g_allowRaw = 0;
+
 // Which event carries "a feed completed". 5/1 on this feeder.
 static int g_feedSiid = 5;
 static int g_feedEiid = 1;
@@ -375,6 +383,7 @@ static bool MiotMCU_EncodeSchedule(const char *text, char *out, int outSize) {
 	int hh, mm, portions, days, enabled;
 	const char *p = text;
 	int pos = 0;
+	int records = 0;
 
 	out[0] = 0;
 	while (*p) {
@@ -415,6 +424,8 @@ static bool MiotMCU_EncodeSchedule(const char *text, char *out, int outSize) {
 		if (enabled != 0 && enabled != 1)
 			return false;
 		if (pos + 10 >= outSize)
+			return false;
+		if (++records > MIOTMCU_SCHED_MAX_RECORDS)
 			return false;
 
 		pos += snprintf(out + pos, outSize - pos, "%02X%02X%02X%02X%02X",
@@ -883,13 +894,12 @@ static void MiotMCU_ProcessLine(const char *line) {
 	}
 	if (!strncmp(line, "time", 4)) {
 		char tmp[48];
-		// Only answer once NTP actually has the time. Before sync,
-		// NTP_GetCurrentTime() returns 0 and we were handing the MCU epoch 0 --
-		// 1970 -- which it would happily use to decide when to run its feeding
-		// schedules. A bare ack instead leaves the MCU asking again, which it
-		// does until satisfied, and it keeps whatever clock it already had.
+		// Before NTP sync answer "0 0". The MCU rejects any epoch before 2024,
+		// keeps the clock it had and asks again. Do not answer "ok": the MCU's
+		// parser scans for a space, and without one it can loop forever (seen
+		// in emulation of the stock firmware).
 		if (!NTP_IsTimeSynced()) {
-			MiotMCU_SendLine("ok");
+			MiotMCU_SendLine("0 0");
 			return;
 		}
 		// "<unix seconds> <utc offset seconds>", as the stock module answers.
@@ -1282,21 +1292,51 @@ static commandResult_t MiotMCU_Cmd_PollInterval(const void* context, const char*
 	return CMD_RES_OK;
 }
 
-// miot_send down action 3 1 1 2
-// Queues a whole raw line verbatim. Main tool while reverse engineering.
-static commandResult_t MiotMCU_Cmd_Send(const void* context, const char* cmd, const char* args, int cmdFlags) {
-	// Not over MQTT: these bypass the channel limits and the replay holdoff, so
-	// one retained message would dispense on every reconnect. Console/HTTP only.
+// miot_allowRaw <0|1>
+static commandResult_t MiotMCU_Cmd_AllowRaw(const void* context, const char* cmd, const char* args, int cmdFlags) {
 	if (cmdFlags & COMMAND_FLAG_SOURCE_MQTT) {
 		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "%s is not accepted over MQTT", cmd);
 		return CMD_RES_ERROR;
 	}
+	Tokenizer_TokenizeString(args, 0);
+	if (Tokenizer_CheckArgsCountAndPrintWarning(cmd, 1)) {
+		return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+	}
+	g_allowRaw = Tokenizer_GetArgInteger(0) == 1;
+	return CMD_RES_OK;
+}
+
+// True when a raw command may run. Never over MQTT: raw commands bypass the
+// channel limits and the replay holdoff, so one retained message would dispense
+// on every reconnect.
+static bool MiotMCU_RawAllowed(const char *cmd, int cmdFlags) {
+	if (cmdFlags & COMMAND_FLAG_SOURCE_MQTT) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "%s is not accepted over MQTT", cmd);
+		return false;
+	}
+	if (!g_allowRaw) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU,
+			"%s is off: it can dispense any amount or erase schedules. Enable with miot_allowRaw 1", cmd);
+		return false;
+	}
+	return true;
+}
+
+// miot_send down action 3 1 1 2
+// Queues a whole raw line verbatim. Main tool while reverse engineering.
+static commandResult_t MiotMCU_Cmd_Send(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	if (!MiotMCU_RawAllowed(cmd, cmdFlags))
+		return CMD_RES_ERROR;
 	if (!(*args)) {
 		addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "miot_send: requires 1 argument (the whole down line)");
 		return CMD_RES_NOT_ENOUGH_ARGUMENTS;
 	}
-	MiotMCU_QueueDown(args);
-	return CMD_RES_OK;
+	// Drops the MCU into its bootloader, waiting for an image.
+	if (strstr(args, "update_fw")) {
+		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "miot_send: update_fw is never sent");
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	return MiotMCU_QueueDown(args) ? CMD_RES_OK : CMD_RES_ERROR;
 }
 
 // miot_action 3 1 1
@@ -1306,12 +1346,8 @@ static commandResult_t MiotMCU_Cmd_Action(const void* context, const char* cmd, 
 	char tmp[MIOTMCU_LINE_SIZE];
 	int siid, aiid, piid, value;
 
-	// Not over MQTT: these bypass the channel limits and the replay holdoff, so
-	// one retained message would dispense on every reconnect. Console/HTTP only.
-	if (cmdFlags & COMMAND_FLAG_SOURCE_MQTT) {
-		addLogAdv(LOG_ERROR, LOG_FEATURE_TUYAMCU, "%s is not accepted over MQTT", cmd);
+	if (!MiotMCU_RawAllowed(cmd, cmdFlags))
 		return CMD_RES_ERROR;
-	}
 	Tokenizer_TokenizeString(args, 0);
 	// following check must be done after 'Tokenizer_TokenizeString',
 	// so we know arguments count in Tokenizer. 'cmd' argument is
@@ -1325,9 +1361,7 @@ static commandResult_t MiotMCU_Cmd_Action(const void* context, const char* cmd, 
 	value = Tokenizer_GetArgIntegerDefault(3, 1);
 
 	snprintf(tmp, sizeof(tmp), "down action %i %i %i %i", siid, aiid, piid, value);
-	MiotMCU_QueueDown(tmp);
-
-	return CMD_RES_OK;
+	return MiotMCU_QueueDown(tmp) ? CMD_RES_OK : CMD_RES_ERROR;
 }
 
 void MiotMCU_Shutdown() {
@@ -1349,6 +1383,7 @@ void MiotMCU_Shutdown() {
 void MiotMCU_Init() {
 	if (g_txMutex == 0)
 		g_txMutex = xSemaphoreCreateMutex();
+	g_allowRaw = 0;
 	g_actionHoldoff = MIOTMCU_ACTION_HOLDOFF_SEC;
 	g_mqttWasConnected = 0;
 	g_lastConnEvents = -1;
@@ -1373,13 +1408,18 @@ void MiotMCU_Init() {
 	UART_InitUART(g_baudRate, 0, false);
 	UART_InitReceiveRingBuffer(MIOTMCU_RX_BUFFER_SIZE);
 
+	//cmddetail:{"name":"miot_allowRaw","args":"[0or1]",
+	//cmddetail:"descr":"Enables miot_send and miot_action until the next restart. They bypass all portion limits.",
+	//cmddetail:"fn":"MiotMCU_Cmd_AllowRaw","file":"driver/drv_miotMCU.c","requires":"",
+	//cmddetail:"examples":"miot_allowRaw 1"}
+	CMD_RegisterCommand("miot_allowRaw", MiotMCU_Cmd_AllowRaw, NULL);
 	//cmddetail:{"name":"miot_send","args":"[RawLine]",
-	//cmddetail:"descr":"Queues a raw MIoT down line, delivered to the MCU on its next get_down poll.",
+	//cmddetail:"descr":"Queues a raw MIoT down line, delivered to the MCU on its next get_down poll. Off until miot_allowRaw 1.",
 	//cmddetail:"fn":"MiotMCU_Cmd_Send","file":"driver/drv_miotMCU.c","requires":"",
 	//cmddetail:"examples":"miot_send down action 3 1 1 2"}
 	CMD_RegisterCommand("miot_send", MiotMCU_Cmd_Send, NULL);
 	//cmddetail:{"name":"miot_action","args":"[SIID] [AIID] [PIID] [Value]",
-	//cmddetail:"descr":"Queues a MIoT action invocation, for example to dispense a portion.",
+	//cmddetail:"descr":"Queues a MIoT action invocation, for example to dispense a portion. Off until miot_allowRaw 1.",
 	//cmddetail:"fn":"MiotMCU_Cmd_Action","file":"driver/drv_miotMCU.c","requires":"",
 	//cmddetail:"examples":"miot_action 3 1 1 1"}
 	CMD_RegisterCommand("miot_action", MiotMCU_Cmd_Action, NULL);
@@ -1393,10 +1433,10 @@ void MiotMCU_Init() {
 	//cmddetail:"fn":"MiotMCU_Cmd_PollInterval","file":"driver/drv_miotMCU.c","requires":"",
 	//cmddetail:"examples":"miot_pollInterval 10"}
 	CMD_RegisterCommand("miot_pollInterval", MiotMCU_Cmd_PollInterval, NULL);
-	//cmddetail:{"name":"linkMiotActionToChannel","args":"[SIID] [AIID] [PIID] [Channel]",
-	//cmddetail:"descr":"Invokes a MIoT action when the given channel is written, passing the written value. Use for dispense and tare.",
+	//cmddetail:{"name":"linkMiotActionToChannel","args":"[SIID] [AIID] [PIID] [Channel] [FixedValue] [Min] [Max]",
+	//cmddetail:"descr":"Invokes a MIoT action when the given channel is written, passing the written value. Use for dispense and tare. FixedValue -1 passes the written value; always set Min and Max for dispensing, as the default Max is 255.",
 	//cmddetail:"fn":"MiotMCU_Cmd_LinkAction","file":"driver/drv_miotMCU.c","requires":"",
-	//cmddetail:"examples":"linkMiotActionToChannel 3 1 1 8"}
+	//cmddetail:"examples":"linkMiotActionToChannel 3 1 1 8 -1 1 6"}
 	CMD_RegisterCommand("linkMiotActionToChannel", MiotMCU_Cmd_LinkAction, NULL);
 	//cmddetail:{"name":"miot_scheduleGet","args":"",
 	//cmddetail:"descr":"Reads the device schedule and publishes it, decoded, to <clientId>/schedule/get.",
@@ -1404,7 +1444,7 @@ void MiotMCU_Init() {
 	//cmddetail:"examples":"miot_scheduleGet"}
 	CMD_RegisterCommand("miot_scheduleGet", MiotMCU_Cmd_ScheduleGet, NULL);
 	//cmddetail:{"name":"miot_scheduleSet","args":"[HH:MM,portions,days,enabled;...]",
-	//cmddetail:"descr":"Replaces the whole device schedule. Times are UTC - the device fires schedules on UTC whatever the module timezone. days is a decimal bitmask, 255 = every day. An empty argument clears all schedules.",
+	//cmddetail:"descr":"Replaces the whole device schedule. Times are UTC - the device fires schedules on UTC whatever the module timezone. days is a decimal bitmask, 255 = every day. At most 30 records. An empty list is refused; use clear to erase all schedules.",
 	//cmddetail:"fn":"MiotMCU_Cmd_ScheduleSet","file":"driver/drv_miotMCU.c","requires":"",
 	//cmddetail:"examples":"miot_scheduleSet 07:00,1,255,1;18:30,2,255,1"}
 	CMD_RegisterCommand("miot_scheduleSet", MiotMCU_Cmd_ScheduleSet, NULL);

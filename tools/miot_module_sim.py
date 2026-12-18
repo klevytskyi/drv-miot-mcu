@@ -26,11 +26,11 @@ opposition. Confirm the module is parked before connecting TX.
 
 USAGE
 -----
-    ./miot_module_sim.py --monitor                 answer polls, log everything
-    ./miot_module_sim.py --get 2 1 4 1             read properties
-    ./miot_module_sim.py --enumerate               map the whole siid/piid space
-    ./miot_module_sim.py --set 3 2 0               write a property (light off)
-    ./miot_module_sim.py --dispense 1 --i-mean-it  DISPENSES REAL FOOD
+    ./miot_module_sim.py -p PORT --monitor                 answer polls, log everything
+    ./miot_module_sim.py -p PORT --get 2 1 4 1             read properties
+    ./miot_module_sim.py -p PORT --enumerate               map the whole siid/piid space
+    ./miot_module_sim.py -p PORT --set 3 2 0               write a property (light off)
+    ./miot_module_sim.py -p PORT --dispense 1 --i-mean-it  DISPENSES REAL FOOD
 
 Requires pyserial. See docs/protocol/miot-serial.md and docs/protocol/device-map.md.
 """
@@ -278,6 +278,17 @@ def main():
     ap.add_argument("--batch", type=int, default=8, help="pairs per get_properties")
     args = ap.parse_args()
 
+    # 3/1 and 3/2 both release food; the MCU itself has no upper limit.
+    portions = args.dispense
+    if args.action and args.action[:2] in ([3, 1], [3, 2]):
+        portions = args.action[3] if len(args.action) > 3 else 1
+    if portions is not None:
+        if not args.i_mean_it:
+            sys.exit("this releases real food into the bowl. "
+                     "Add --i-mean-it if that is what you want.")
+        if not 1 <= portions <= 10:
+            sys.exit("portions must be 1-10")
+
     m = MiotModule(args.port, args.baud, verbose=not args.quiet)
     print(f"impersonating the module on {args.port} @ {args.baud}", flush=True)
 
@@ -312,9 +323,6 @@ def main():
         print(f"\n{res}")
 
     elif args.dispense is not None:
-        if not args.i_mean_it:
-            sys.exit("--dispense releases real food into the bowl. "
-                     "Add --i-mean-it if that is what you want.")
         print(f"\ndispensing {args.dispense} portion(s)...")
         res = m.request(f"down action 3 1 1 {args.dispense}", wait=8.0)
         print(f"\nresult: {res}")

@@ -5,3 +5,5 @@ __pycache__/
 *.py[cod]
 .DS_Store
 out/
+# Compiled firmware contains third-party code with its own licences.
+docker/artifacts/

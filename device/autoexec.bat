@@ -16,7 +16,7 @@ SetFlag 26 1
 SetFlag 27 1
 
 // NTP must run BEFORE the MIoT driver is useful for timekeeping. The MCU asks
-// "time posix" and we answer from NTP; without it we reply 0 and the MCU keeps
+// "time posix" and we answer from NTP; without it we reply "0 0" and the MCU keeps
 // re-asking (observed: 6 times in 18 seconds). This is not cosmetic -- the
 // feeder runs its own feeding schedules, so it needs a real clock.
 startDriver NTP
@@ -33,7 +33,8 @@ startDriver MiotMCU
 // default type is silently never published AND never discovered, so it would
 // simply not appear in Home Assistant.
 
-// 2/1 device fault: 1 = normal, 2 = feeding, 4 = hopper empty
+// 2/1 device fault: 1 = normal, 2 = feeding, 4 = fault: motor jam,
+// hopper empty or scale fault. 2/2 says which, and is not mapped yet.
 // ReadOnlyEnum renders the raw code as a word in Home Assistant. SetChannelEnum
 // is mandatory here, not decorative: hass_createEnumChannelInfo dereferences the
 // enum with no NULL check, so an Enum-typed channel without one is a crash risk.
@@ -41,7 +42,7 @@ startDriver MiotMCU
 // answer arrives.
 linkMiotPropertyToChannel 2 1 1
 setChannelType 1 ReadOnlyEnum
-SetChannelEnum 1 0:Unknown 1:Normal 2:Feeding "4:Hopper empty"
+SetChannelEnum 1 0:Unknown 1:Normal 2:Feeding 4:Fault
 setChannelLabel 1 "Status"
 
 // 3/1 battery percent. The pack is 4S1P: 0% at 3.0 V, 56% at 4.0 V, 100% at 4.5 V
@@ -49,7 +50,7 @@ linkMiotPropertyToChannel 3 1 2
 setChannelType 2 BatteryLevelPercent
 setChannelLabel 2 "Battery"
 
-// 3/5 portion size in grams (3/4 carries the same value in 0.1 g)
+// 3/5 portion size in grams (3/4 is the bowl-full threshold, not a portion size)
 linkMiotPropertyToChannel 3 5 3
 setChannelType 3 ReadOnly
 setChannelLabel 3 "Portion Size"
@@ -59,12 +60,13 @@ linkMiotPropertyToChannel 4 1 4
 setChannelType 4 ReadOnly
 setChannelLabel 4 "Bowl Weight"
 
-// 4/3 feed counter since MCU boot
+// 4/3 eating sessions today, counted by the MCU from the bowl getting lighter.
+// Not a count of feeds.
 linkMiotPropertyToChannel 4 3 5
 setChannelType 5 ReadOnly
-setChannelLabel 5 "Feed Count"
+setChannelLabel 5 "Eating Sessions"
 
-// 5/2 portions dispensed on the last feed
+// 5/2 portions REQUESTED by the last feed. Not proof that food landed.
 linkMiotPropertyToChannel 5 2 6
 setChannelType 6 ReadOnly
 setChannelLabel 6 "Last Portions"

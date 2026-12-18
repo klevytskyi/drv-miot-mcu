@@ -35,7 +35,8 @@ MCU -> module   event_occured <siid> <eiid> <piid> <value> ...
 MCU -> module   net / time posix / model / version / mac      housekeeping
 ```
 
-Dreame renames Xiaomi's `MIIO_` prefix to `DMIO_`; both are accepted.
+Dreame renames Xiaomi's `MIIO_` prefix to `DMIO_`. The driver sends neither; it reports its
+state when the MCU asks with `net`.
 
 ### Two things that will bite an implementer
 
@@ -69,10 +70,24 @@ docs/      build notes
 ## Quick start
 
 ```bash
-./patches/install.sh /path/to/OpenBK7231T_App
-./patches/bl602-uart-read64.sh /path/to/OpenBK7231T_App
-./docker/build.sh --src /path/to/OpenBK7231T_App
+OBK=/path/to/OpenBK7231T_App
+git clone https://github.com/openshwprojects/OpenBK7231T_App.git "$OBK"
+# The SDK (~1.5 GB) must exist before the pin and flash-chip patches run.
+git -C "$OBK" submodule update --init --depth 1 sdk/OpenBL602
+
+./patches/install.sh "$OBK"
+./patches/bl602-uart-read64.sh "$OBK"
+./patches/bl602-uart-pins.sh "$OBK"       # MOVA PF10 Pro pins; check your device
+./docker/build.sh --src "$OBK" --clean-build
 ```
+
+The default flash chip is `5e4015`, as on the PF10 Pro. Use `--flash-id` for another.
+Opening the feeder, backing up the module and the first flash are covered in
+[`mova-pf10-pro`](https://github.com/klevytskyi/mova-pf10-pro).
+
+> **Tested on:** OpenBeken commit `c9d9cd89`. The version running on both feeders is
+> the one before the 30-record limit, the `0 0` time reply and `miot_allowRaw` were
+> added. Those three changes compile but have not run on hardware yet.
 
 On the device:
 
@@ -92,8 +107,11 @@ This hardware drops food in front of an animal, so doubtful commands are refused
 - Dispense and tare are ignored for 20 s after boot and after every MQTT reconnect,
   when retained messages replay. MQTT schedule writes are refused in that window too.
 - A queued action is dropped after 5 s, and a second one is refused while one waits.
-- `miot_send` and `miot_action` work from the console and HTTP only, never over MQTT.
-- Schedule records carry 1-10 portions. An empty or invalid list is refused;
+- `miot_send` and `miot_action` bypass these limits, so they are off until
+  `miot_allowRaw 1`, reset on restart, and never work over MQTT.
+- `down update_fw`, which puts the MCU into its bootloader, is never sent.
+- Schedules hold at most 30 records of 1-10 portions. A 31st would corrupt the MCU's
+  schedule count. An empty or invalid list is refused;
   `miot_scheduleSet clear` is the only way to erase it.
 
 ### Updating firmware over the network (BL602)
@@ -134,7 +152,7 @@ curl -X POST --data-binary @device/autoexec.bat http://<device>/api/lfs/autoexec
 curl http://<device>/api/lfs/autoexec.bat        # read back to verify
 ```
 
-A successful write answers `{"fname":"autoexec.bat","size":995}`. A 404 on the read
+A successful write answers `{"fname":"autoexec.bat","size":<bytes>}`. Check that it matches the file. A 404 on the read
 means the build has no LittleFS.
 
 > **A software `reboot` re-samples GPIO8.** If your boot-mode line is still wired,
@@ -272,7 +290,6 @@ that fails silently.
 ## What's left
 
 - Set the MCU clock promptly after a restart.
-- Block raw commands that erase schedules or enter the MCU bootloader.
 - Expose the individual fault bits.
 - Contribute the general parts upstream.
 
@@ -285,4 +302,6 @@ reverse-engineering record — teardown, protocol captures, device map — lives
 
 ## License
 
-MIT.
+MIT, for the files in this repository. A firmware image you build also contains
+OpenBeken, the Bouffalo SDK and other third-party code under their own terms, so no
+binaries are distributed here.
