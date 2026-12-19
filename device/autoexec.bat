@@ -128,3 +128,8 @@ setChannelLabel 9 "Tare Scale"
 
 // Do NOT add `waitFor MQTTState 1` above the mappings: if the broker is ever
 // unreachable it blocks forever and none of this file runs.
+
+// Restart the module after 10 minutes without MQTT. Runs once per boot, so a
+// broker outage means a restart about every 10 minutes. Schedules run on the MCU.
+// Remove this line if you do not use MQTT: the counter runs without it too.
+addChangeHandler NoMQTTTime > 600 reboot

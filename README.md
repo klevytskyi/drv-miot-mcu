@@ -159,6 +159,12 @@ curl http://<device>/api/lfs/autoexec.bat        # read back to verify
 A successful write answers `{"fname":"autoexec.bat","size":<bytes>}`. Check that it matches the file. A 404 on the read
 means the build has no LittleFS.
 
+The last line of that file restarts the module after 10 minutes without an MQTT
+connection. This recovers a module that is running but disconnected, not one that
+has frozen or lost power. While a broker is down, the module restarts about every
+10 minutes; schedules stored in the MCU do not depend on MQTT. **Delete the line if
+you do not use MQTT**, or the module will restart every 10 minutes.
+
 > **A software `reboot` re-samples GPIO8.** If your boot-mode line is still wired,
 > hold it low across the reboot or the module comes back in the ROM downloader
 > instead of on the network.
